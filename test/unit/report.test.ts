@@ -41,6 +41,14 @@ describe("report", () => {
     expect(lines.at(-3)).toMatch(/^\s+\d+\s{2}complexity/); // no dangling file header before the tail
   });
 
+  it("renders multi-line messages as indented continuation lines, counted against the cap", () => {
+    const multi: Finding = { checkId: "lint", rule: "lint", message: "`npm run lint` exited 1:\nline a\nline b\n", key: "k" };
+    const out = formatFindings([multi], { maxLines: 40 }).split("\n");
+    expect(out.slice(3)).toEqual(["(project)", "   -  lint                 `npm run lint` exited 1:", "      line a", "      line b"]);
+    const long: Finding = { ...multi, message: Array.from({ length: 100 }, (_, i) => `l${i}`).join("\n") };
+    expect(formatFindings([long, f("a.ts", 1)], { maxLines: 20 }).split("\n").length).toBeLessThanOrEqual(20);
+  });
+
   it("does not truncate when it fits exactly", () => {
     const out = formatFindings([f("a.ts", 1), f("a.ts", 2)], { maxLines: 6 });
     expect(out.split("\n")).toHaveLength(6);

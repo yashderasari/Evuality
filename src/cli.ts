@@ -4,10 +4,15 @@ import { enableCompileCache } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { benchPostEdit } from "./bench.js";
-import { CONFIG_PATH, loadConfigOrDefaults } from "./core/config.js";
+import { typecheckCommand } from "./checks/typecheck.js";
+import { CONFIG_PATH, loadConfigOrDefaults, type Config } from "./core/config.js";
+import { exec } from "./core/exec.js";
+import { NotARepo, resolveBase } from "./core/git.js";
 import { readStdin, runHook, type HookSpec } from "./core/hookIO.js";
+import { scriptCommand } from "./core/resolve.js";
 import { guardSpec } from "./hooks/guard.js";
 import { postEditSpec } from "./hooks/postEdit.js";
+import { stopSpec } from "./hooks/stop.js";
 
 // Every hook is a fresh process; caching compiled ESLint/TypeScript code saves ~70ms per post-edit (Node >= 22.1).
 enableCompileCache?.();
@@ -15,8 +20,7 @@ enableCompileCache?.();
 const USAGE = "usage: evuality <hook guard|post-edit|stop | doctor [--bench]>";
 const BASELINE_PATH = ".claude/evuality/baseline.json";
 
-// stop arrives in Phase 3.
-const hooks: Record<string, HookSpec> = { guard: guardSpec, "post-edit": postEditSpec };
+const hooks: Record<string, HookSpec> = { guard: guardSpec, "post-edit": postEditSpec, stop: stopSpec };
 
 async function hook(name: string | undefined): Promise<number> {
   const raw = await readStdin().catch(() => ""); // unreadable stdin -> handled as bad input, exit 0
@@ -24,10 +28,11 @@ async function hook(name: string | undefined): Promise<number> {
   return runHook((name && hooks[name]) || unknown, raw);
 }
 
-function doctor(root: string): number {
+type Line = (status: "ok" | "warn" | "FAIL", label: string, detail: string) => void;
+const line: Line = (status, label, detail) => console.log(`${status.padEnd(4)}  ${label.padEnd(12)} ${detail}`);
+
+async function doctor(root: string): Promise<number> {
   let ok = true;
-  const line = (status: "ok" | "warn" | "FAIL", label: string, detail: string): void =>
-    console.log(`${status.padEnd(4)}  ${label.padEnd(12)} ${detail}`);
 
   line("ok", "node", process.version);
   line("ok", "root", root);
@@ -38,11 +43,39 @@ function doctor(root: string): number {
   } else {
     line("ok", "config", existsSync(join(root, CONFIG_PATH)) ? `${CONFIG_PATH} valid` : "no config file, using defaults");
   }
-  line("ok", "baseBranch", `${cfg.baseBranch} (configured; resolution not implemented yet)`);
+  await doctorBase(root, cfg);
+  await doctorTools(root, cfg);
   line("ok", "thresholds", Object.entries(cfg.thresholds).map(([k, v]) => `${k}=${v}`).join(" "));
   if (existsSync(join(root, BASELINE_PATH))) line("ok", "baseline", BASELINE_PATH);
   else line("warn", "baseline", `missing ${BASELINE_PATH}: every knip/jscpd finding counts as new. Run \`evuality baseline\`.`);
   return ok ? 0 : 1;
+}
+
+async function doctorBase(root: string, cfg: Config): Promise<void> {
+  try {
+    const base = await resolveBase(root, cfg.baseBranch);
+    line(base.via.startsWith("merge-base") ? "ok" : "warn", "base", `${base.sha.slice(0, 12)} via ${base.via} (baseBranch: ${cfg.baseBranch})`);
+  } catch (e) {
+    line("warn", "base", e instanceof NotARepo ? "not a git repo: hooks exit 0 without checking" : (e as Error).message);
+  }
+}
+
+/** The commands Stop would run, resolved from this repo (never the harness's own copies). */
+async function doctorTools(root: string, cfg: Config): Promise<void> {
+  const tc = typecheckCommand(root, cfg);
+  if ("argv" in tc) {
+    let version = "";
+    const [bin = ""] = tc.argv;
+    if (bin.endsWith("/tsc")) {
+      const r = await exec(bin, ["--version"], { cwd: root, timeoutMs: 10_000 });
+      version = r.code === 0 ? ` [${r.stdout.trim()}]` : ` [--version failed: ${r.spawnError ?? r.stderr.trim()}]`;
+    }
+    line("ok", "typecheck", tc.argv.join(" ") + version);
+  } else {
+    line("warn", "typecheck", "skip" in tc ? `skipped: ${tc.skip}` : tc.error);
+  }
+  const lint = scriptCommand(root, cfg.commands.lint, "lint");
+  line("ok", "lint", lint ? lint.join(" ") : "skipped: no lint command or script");
 }
 
 async function bench(): Promise<number> {
@@ -59,7 +92,7 @@ async function main(argv: string[]): Promise<number> {
   const root = process.env.CLAUDE_PROJECT_DIR || process.cwd();
   if (cmd === "hook") return hook(sub);
   if (cmd === "doctor") {
-    const code = doctor(root);
+    const code = await doctor(root);
     return sub === "--bench" ? Math.max(code, await bench()) : code;
   }
   console.error(USAGE);

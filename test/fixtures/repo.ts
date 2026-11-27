@@ -1,0 +1,84 @@
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join, resolve } from "node:path";
+
+// Temp git repos with a `main` branch for Stop / git tests. Git runs with isolated config so the
+// developer's global hooks, signing or default branch can't leak in.
+
+const HARNESS = resolve(".");
+const GIT_ENV = {
+  ...process.env,
+  GIT_CONFIG_GLOBAL: "/dev/null",
+  GIT_CONFIG_NOSYSTEM: "1",
+  GIT_AUTHOR_NAME: "t",
+  GIT_AUTHOR_EMAIL: "t@example.com",
+  GIT_COMMITTER_NAME: "t",
+  GIT_COMMITTER_EMAIL: "t@example.com",
+};
+
+export const TSCONFIG = JSON.stringify({ compilerOptions: { strict: true, noEmit: true, skipLibCheck: true }, include: ["src"] });
+
+export type Repo = {
+  root: string;
+  git: (...args: string[]) => string;
+  write: (rel: string, text: string) => Repo;
+  rm: (rel: string) => Repo;
+  commit: (msg?: string) => Repo;
+  /** Link a real tsc (the harness's TypeScript, standing in for the repo's own) into node_modules/.bin. */
+  withTsc: () => Repo;
+  /** A fake node_modules/.bin/<name> shell script. */
+  fakeBin: (name: string, script: string) => Repo;
+};
+
+export function makeRepo(files: Record<string, string> = {}, opts: { init?: boolean; commit?: boolean } = {}): Repo {
+  const root = mkdtempSync(join(tmpdir(), "evu-repo-"));
+  const repo: Repo = {
+    root,
+    git: (...args) => {
+      const r = spawnSync("git", args, { cwd: root, encoding: "utf8", env: GIT_ENV });
+      if (r.status !== 0) throw new Error(`git ${args.join(" ")}: ${r.stderr}`);
+      return r.stdout;
+    },
+    write: (rel, text) => {
+      mkdirSync(dirname(join(root, rel)), { recursive: true });
+      writeFileSync(join(root, rel), text);
+      return repo;
+    },
+    rm: (rel) => {
+      rmSync(join(root, rel));
+      return repo;
+    },
+    commit: (msg = "change") => {
+      repo.git("add", "-A");
+      repo.git("commit", "-q", "--allow-empty", "-m", msg);
+      return repo;
+    },
+    withTsc: () => {
+      mkdirSync(join(root, "node_modules/.bin"), { recursive: true });
+      symlinkSync(join(HARNESS, "node_modules/typescript"), join(root, "node_modules/typescript"));
+      symlinkSync("../typescript/bin/tsc", join(root, "node_modules/.bin/tsc"));
+      return repo;
+    },
+    fakeBin: (name, script) => {
+      repo.write(`node_modules/.bin/${name}`, `#!/bin/sh\n${script}\n`);
+      chmodSync(join(root, "node_modules/.bin", name), 0o755);
+      return repo;
+    },
+  };
+  if (opts.init === false) return repo;
+  repo.git("init", "-q", "-b", "main");
+  repo.write(".gitignore", "node_modules/\n");
+  for (const [rel, text] of Object.entries(files)) repo.write(rel, text);
+  if (opts.commit !== false) repo.commit("base");
+  return repo;
+}
+
+/** A typical TS repo: tsconfig, one clean source file, committed on main; tsc linked in. */
+export function tsRepo(extra: Record<string, string> = {}): Repo {
+  return makeRepo({ "tsconfig.json": TSCONFIG, "src/a.ts": "export const a: number = 1;\n", ...extra }).withTsc();
+}
+
+export function stopInput(root: string, session = "s1"): string {
+  return JSON.stringify({ session_id: session, cwd: root, hook_event_name: "Stop", stop_hook_active: false });
+}

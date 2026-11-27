@@ -222,9 +222,10 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 5. Keep paths that exist on disk, have a source extension and don't match `ignore`.
 6. Split the result into `sourceFiles` and `testFiles` using `testGlobs`.
 7. Not a git repo: return `null`. Every hook then exits 0 silently.
+8. All git calls run with `--relative` from the project root, so a root inside a larger repo sees only its own files. A repo with no commits diffs against git's empty tree.
 
 **Added lines** (for the suppression scan):
-- Tracked files: parse `git diff -U0 <base> -- <file>`
+- Tracked files: parse one `git diff -U0 -M <base>` (no pathspec, so renames are detected and a moved file's old lines don't count as added)
 - Untracked files: every line counts as added
 
 ## 8. State (`state.ts`)
@@ -234,7 +235,7 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 - **Fingerprint:** SHA256 over:
   - Base SHA
   - `git diff <base>` output
-  - Path and contents of each untracked source file
+  - Path and contents of each untracked changed file
   - The resolved config JSON
 - Write atomically: write a temp file in the same directory, then rename.
 - Delete state files older than 7 days on each Stop run.
@@ -286,7 +287,7 @@ Matcher: `Edit|Write`.
 Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude Code also has its own block cap (8 by default) as a final backstop.
 
 1. Load config, resolve changed files.
-   - No git repo, or no changed source or test files: exit 0.
+   - No git repo, or no changed source, test or protected files: exit 0. (A protected file alone still runs group A, so its warning appears.)
 2. Compute the fingerprint.
    - Equal to `lastPassFingerprint`: exit 0 without running anything.
 3. **Group A** (cheap, run all, collect results):
@@ -306,7 +307,7 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
      - Increment `failures`.
      - If `failures > maxStopRetries`: reset to 0 and exit 0 with `{"systemMessage": "Quality gate still failing after N attempts. Review manually: <short summary>"}`.
      - Otherwise exit 2 with feedback headed `attempt n/max`.
-   - Tool errors: apply `toolErrorPolicy`. `skipped` results only appear in `doctor` and `check` output.
+   - Tool errors: apply `toolErrorPolicy`. Under `block` they count as failures (and toward the retry cap). Under `warn` they go in the `systemMessage`, and the pass is not recorded as `lastPassFingerprint`, so the same code is checked again once the tool works. `skipped` results only appear in `doctor` and `check` output.
 7. Settings `timeout` for Stop: 900 seconds. Each check also has its own timeout. A timeout counts as `error`.
 
 ## 10. Harness ESLint (`eslintRules.ts`)
@@ -354,7 +355,7 @@ Scan added lines in changed source and test files for:
    - `typecheck` script in package.json
    - `<repo>/node_modules/.bin/tsc --noEmit -p tsconfig.json` (if `tsconfig.json` exists)
    - Otherwise `skipped`
-2. Parse `file(line,col): error TSxxxx: msg` lines into findings.
+2. Parse `file(line,col): error TSxxxx: msg` lines into findings (the tsc fallback adds `--pretty false`). Indented continuation lines join the previous message; `error TSxxxx: msg` without a location becomes a finding with no file.
 3. Nonzero exit with no parsed errors counts as `error`.
 4. Report **all** type errors, not just those in changed files. A change can break other files.
 

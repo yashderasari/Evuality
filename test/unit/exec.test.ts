@@ -15,7 +15,27 @@ function alive(pid: number): boolean {
 describe("exec", () => {
   it("captures stdout, stderr and exit code", async () => {
     const r = await exec("sh", ["-c", "echo out; echo err >&2; exit 3"], { cwd, timeoutMs: 5000 });
-    expect(r).toEqual({ code: 3, stdout: "out\n", stderr: "err\n", timedOut: false, spawnError: null });
+    expect(r).toEqual({ code: 3, stdout: "out\n", stderr: "err\n", timedOut: false, spawnError: null, truncated: false });
+  });
+
+  it("caps each stream at maxBytes and sets truncated", async () => {
+    const r = await exec("sh", ["-c", "head -c 5000 /dev/zero | tr '\\0' a; echo err >&2"], { cwd, timeoutMs: 5000, maxBytes: 1000 });
+    expect(r.stdout).toBe("a".repeat(1000));
+    expect(r.stderr).toBe("err\n");
+    expect(r.truncated).toBe(true);
+    expect(r.code).toBe(0); // still waits for a clean exit
+  });
+
+  it("default cap is 10 MB", async () => {
+    const r = await exec("sh", ["-c", "head -c 10485761 /dev/zero"], { cwd, timeoutMs: 10000 });
+    expect(r.stdout.length).toBe(10 * 1024 * 1024);
+    expect(r.truncated).toBe(true);
+  });
+
+  it("does not split multi-byte characters across chunks", async () => {
+    const r = await exec("node", ["-e", "process.stdout.write('é'.repeat(100000))"], { cwd, timeoutMs: 5000 });
+    expect(r.stdout).toBe("é".repeat(100000));
+    expect(r.truncated).toBe(false);
   });
 
   it("passes args without a shell", async () => {

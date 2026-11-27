@@ -23,13 +23,15 @@ export function formatFindings(findings: Finding[], opts: ReportOptions): string
   }
   const files = [...byFile.keys()].sort((a, b) => (a === PROJECT ? 1 : b === PROJECT ? -1 : a < b ? -1 : a > b ? 1 : 0)); // not localeCompare: same order on every machine
 
-  const body: { text: string; finding: boolean }[] = [];
+  // kind: file header, first line of a finding, or a continuation line of a multi-line message
+  const body: { text: string; kind: "file" | "finding" | "more" }[] = [];
   for (const file of files) {
-    body.push({ text: file, finding: false });
+    body.push({ text: file, kind: "file" });
     const sorted = [...(byFile.get(file) ?? [])].sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
     for (const f of sorted) {
-      const line = String(f.line ?? "-").padStart(4);
-      body.push({ text: `${line}  ${f.rule.padEnd(20)} ${oneLine(f.message)}`, finding: true });
+      const [first = "", ...rest] = f.message.trimEnd().split("\n");
+      body.push({ text: `${String(f.line ?? "-").padStart(4)}  ${f.rule.padEnd(20)} ${first}`, kind: "finding" });
+      for (const r of rest) body.push({ text: `${" ".repeat(6)}${r.trimEnd()}`, kind: "more" });
     }
   }
 
@@ -39,16 +41,12 @@ export function formatFindings(findings: Finding[], opts: ReportOptions): string
 
   const room = Math.max(0, opts.maxLines - header.length - 2); // reserve blank + "more" line
   const kept = body.slice(0, room);
-  while (kept.length > 0 && !kept[kept.length - 1]?.finding) kept.pop(); // no dangling file header
-  const shown = kept.filter((b) => b.finding).length;
+  while (kept.length > 0 && kept[kept.length - 1]?.kind === "file") kept.pop(); // no dangling file header
+  const shown = kept.filter((b) => b.kind === "finding").length;
   return [
     ...header,
     ...kept.map((b) => b.text),
     "",
     `…and ${findings.length - shown} more findings (run \`npx evuality check\` to see all)`,
   ].join("\n");
-}
-
-function oneLine(s: string): string {
-  return s.replace(/\s*\n\s*/g, " ⏎ ");
 }
