@@ -4,6 +4,7 @@ import { enableCompileCache } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { benchPostEdit } from "./bench.js";
+import { check } from "./check.js";
 import { typecheckCommand } from "./checks/typecheck.js";
 import { CONFIG_PATH, loadConfigOrDefaults, type Config } from "./core/config.js";
 import { exec } from "./core/exec.js";
@@ -18,7 +19,7 @@ import { stopSpec } from "./hooks/stop.js";
 // Every hook is a fresh process; caching compiled ESLint/TypeScript code saves ~70ms per post-edit (Node >= 22.1).
 enableCompileCache?.();
 
-const USAGE = "usage: evuality <hook guard|post-edit|stop|session-start | doctor [--bench]>";
+const USAGE = "usage: evuality <hook guard|post-edit|stop|session-start | check [--all | --files <path>…] | doctor [--bench]>";
 const BASELINE_PATH = ".claude/evuality/baseline.json";
 
 const hooks: Record<string, HookSpec> = { guard: guardSpec, "post-edit": postEditSpec, stop: stopSpec, "session-start": sessionStartSpec };
@@ -92,6 +93,7 @@ async function main(argv: string[]): Promise<number> {
   const [cmd, sub] = argv;
   const root = process.env.CLAUDE_PROJECT_DIR || process.cwd();
   if (cmd === "hook") return hook(sub);
+  if (cmd === "check") return check(root, argv.slice(1));
   if (cmd === "doctor") {
     const code = await doctor(root);
     return sub === "--bench" ? Math.max(code, await bench()) : code;

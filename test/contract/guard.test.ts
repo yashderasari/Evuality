@@ -195,12 +195,15 @@ describe("guard: Bash", () => {
 });
 
 describe("guard: budget", () => {
-  // Target is < 100ms (§9.1). The ceiling is loose so a busy CI box doesn't flake; no-spawn is asserted in unit/guard.
+  // Target is < 100ms (§9.1). The ceiling applies to the fastest of 5 runs, so other test files spawning vitest/jest
+  // in parallel can't flake it, while a real regression (e.g. the guard loading ESLint, ~+300ms) fails every run.
+  // No-spawn is asserted in unit/guard.
   it("whole hook process finishes under 250ms", () => {
-    for (let i = 0; i < 3; i++) {
+    const times = Array.from({ length: 5 }, () => {
       const t = performance.now();
       expect(bash("sed -i x tsconfig.json && npm test | grep ok").code).toBe(2);
-      expect(performance.now() - t).toBeLessThan(250);
-    }
+      return performance.now() - t;
+    });
+    expect(Math.min(...times)).toBeLessThan(250);
   });
 });

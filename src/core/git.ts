@@ -72,17 +72,21 @@ export async function changedFiles(root: string, config: Config, sessionHead: st
   const untracked = new Set(nulSplit(others));
   const changed = [...new Set([...tracked, ...untracked])].filter((p) => isFile(join(root, p))).sort();
 
+  return { base, ...classify(changed, config), changed, deleted, untracked };
+}
+
+/** Keep paths with a source extension that aren't ignored, split into source and test files. */
+export function classify(paths: string[], config: Config): { sourceFiles: string[]; testFiles: string[] } {
   const ignored = picomatch(config.ignore, { dot: true });
   const isTest = picomatch(config.testGlobs, { dot: true });
-  const code = changed.filter((p) => config.sourceExtensions.includes(extname(p)) && !ignored(p));
-  return {
-    base,
-    sourceFiles: code.filter((p) => !isTest(p)),
-    testFiles: code.filter((p) => isTest(p)),
-    changed,
-    deleted,
-    untracked,
-  };
+  const code = paths.filter((p) => config.sourceExtensions.includes(extname(p)) && !ignored(p));
+  return { sourceFiles: code.filter((p) => !isTest(p)), testFiles: code.filter((p) => isTest(p)) };
+}
+
+/** Every tracked and untracked (not ignored) file under root that exists: for `evuality check --all`. */
+export async function allFiles(root: string): Promise<string[]> {
+  const out = await git(root, ["ls-files", "--cached", "--others", "--exclude-standard", "-z"]);
+  return [...new Set(nulSplit(out))].filter((p) => isFile(join(root, p))).sort();
 }
 
 /** `--name-status -z`: "M\0path\0", "R100\0old\0new\0", "D\0path\0". */

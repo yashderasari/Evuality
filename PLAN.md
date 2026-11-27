@@ -269,7 +269,7 @@ Matchers: `Edit|Write|NotebookEdit` and `Bash`.
   6. Output redirects are judged by their target: `cat tsconfig.json > /tmp/out` is allowed, `… > tsconfig.json` is blocked.
 - No other checks. Section 9.3 has the backstop.
 
-**Budget:** aim for under 100ms, no external processes. Tests assert that no process is spawned and that the whole hook process stays under a 250ms ceiling.
+**Budget:** aim for under 100ms, no external processes. Tests assert that no process is spawned and that the fastest of 5 whole-process runs stays under a 250ms ceiling.
 
 ### 9.2 `post-edit` (PostToolUse)
 
@@ -300,7 +300,7 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
    - Harness ESLint on all changed source and test files. This catches files written through Bash.
    - `typecheck`
    - `projectLint` (only if a `lint` script exists or a command is configured)
-4. If group A has failures, skip group B and report.
+4. If group A has failures (or tool errors under `block`), skip group B and report. Tool errors under `warn` don't stop group B.
 5. **Group B** (expensive):
    - `knip`
    - `jscpd`
@@ -397,21 +397,28 @@ Scan added lines in changed source and test files for:
 
 ### 12.5 Tests and coverage
 
-**Detection:** Vitest if it's in dependencies or devDependencies, else Jest, else `skipped`. `commands.test` overrides detection but still needs the JSON outputs below.
+**Detection:** Vitest if it's in dependencies or devDependencies, else Jest, else `skipped`. The binary comes from the target repo's `node_modules/.bin` only. `commands.test` replaces the command prefix (for Vitest it must include `run`); detection still decides which result flags are appended, so a `commands.test` without a detected runner is `skipped`.
 
-**Vitest:**
-1. Run `vitest run --coverage --coverage.reporter=json-summary --reporter=json --outputFile=<tmp>/results.json`
-2. Add `--coverage.include=<file>` for each changed source file, so untested files report 0%.
-3. Confirm the flags against the installed Vitest version.
+**Vitest** (flags checked against Vitest 4.1.12, `vitest --help` and real runs):
+1. Run `vitest run --coverage --coverage.reporter=json-summary --coverage.reportsDirectory=<tmp>/coverage --reporter=json --outputFile=<tmp>/results.json --passWithNoTests`
+2. Add `--coverage.include=<glob>` for each changed source file, so untested files report 0%. Without it, Vitest 4 reports only files that tests loaded.
+3. Differences from the original plan:
+   - `--coverage.reportsDirectory` added so the repo's own `./coverage` is never touched.
+   - `--passWithNoTests` added. Vitest 4.1 writes results without it, but older versions exit first.
+   - Vitest writes **no** coverage report when any test fails (`coverage.reportOnFailure` defaults to false), so coverage is only evaluated once tests pass.
 
-**Jest:**
-1. Run `jest --ci --json --outputFile=<tmp>/results.json --coverage --coverageReporters=json-summary`
-2. Add `--collectCoverageFrom=<file>` for each changed source file.
+**Jest** (flags checked against Jest 30.5.2):
+1. Run `jest --ci --json --outputFile=<tmp>/results.json --coverage --coverageReporters=json-summary --coverageDirectory=<tmp>/coverage --passWithNoTests`
+2. Add `--collectCoverageFrom=<glob>` for each changed source file. It replaces the config's list for this run.
+3. Differences: `--coverageDirectory` added (repo's `./coverage` untouched). `--passWithNoTests` is required: without it a repo with no test files writes no results, and an untested new file would pass unnoticed.
+
+**Passing files safely:** each glob is its own argv entry (no shell). Paths are glob-escaped (`src/(auth)/[id].ts` matches only itself). Past 64 KB of include arguments (far below macOS `ARG_MAX` of 1 MB and Linux's 128 KB per argument), the globs collapse to one `dir/*` per directory, then one `top/**` per top-level directory, then `**`. Over-including is harmless: only changed files are evaluated.
 
 **Evaluation:**
-- Results file missing or unparsable: `error`.
-- `numFailedTests > 0`: `fail`, listing up to 10 failing test names with their first error line.
-- Each changed source file (excluding tests) with line coverage below `minCoverage`, or missing from the summary: `fail`.
+- Results file missing or unparsable: `error` (for example a broken test config). The runner's output is not parsed, so the 10 MB output cap does not apply here; only start failures and timeouts (`timeoutsSec.tests`) are errors.
+- Failing tests: `fail`, listing up to 10 failing test names with their first error line. A test file that fails to load (no assertions ran) is a `test-suite-failed` finding. Coverage is not evaluated until tests pass.
+- Coverage summary missing after passing tests (for example no coverage provider installed): `error`.
+- Each changed source file (excluding tests) with line coverage below `minCoverage`, or missing from the summary: `fail`. Summary keys are absolute real paths, mapped back to repo paths. A file with no executable lines reports 100% in both runners.
 
 ## 13. Baseline (`baseline.ts`)
 
@@ -430,6 +437,8 @@ Scan added lines in changed source and test files for:
 |---|---|
 | `evuality hook guard\|post-edit\|stop\|session-start` | Hook entry points, read stdin |
 | `evuality check [--all] [--files a b]` | Run Stop checks manually and print everything. Exit 1 on failures. For you and later CI |
+
+`check` runs the same group A and group B logic as Stop, without hook I/O, state, the fingerprint or the retry counter. It prints one status line per check (including `skipped`), every finding with no `maxFeedbackLines` cap, and the warnings. `--all` checks every tracked and untracked source file; `--files` checks only the named ones. In both, every line counts as added for the suppression scan.
 | `evuality baseline` | Write the baseline |
 | `evuality doctor [--bench]` | Show base branch, resolved tools and versions, config validity, baseline presence. `--bench` times post-edit and each Stop check |
 | `evuality install` | Create `.claude/evuality/config.json` from the template if missing. Merge the hook entries into `.claude/settings.json` |
@@ -589,6 +598,7 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - The Bash guard is best effort. A determined agent can still change protected files through scripts. The Stop warning on protected diffs is the backstop, and you should review those diffs.
 - The baseline only freezes knip and jscpd findings. Complexity and LOC apply to every changed file, including old code you touch.
 - Coverage only measures lines executed, not test quality. Mutation testing comes later.
+- Coverage is in-process: code that tests only reach by spawning a subprocess (a CLI entry point, for example) reports 0%.
 - Hooks enforce rules, not good design. Plan review and reading diffs still matter.
 
 ## 18. Later (do not build in v1)

@@ -29,7 +29,20 @@ export type Repo = {
   withTsc: () => Repo;
   /** A fake node_modules/.bin/<name> shell script. */
   fakeBin: (name: string, script: string) => Repo;
+  /** Link the harness's vitest + @vitest/coverage-v8 (standing in for the repo's own) and declare the dependency. */
+  withVitest: () => Repo;
+  /** Link the harness's jest and declare the dependency. */
+  withJest: () => Repo;
 };
+
+function link(root: string, pkg: string, bin?: [string, string]): void {
+  mkdirSync(dirname(join(root, "node_modules", pkg)), { recursive: true });
+  symlinkSync(join(HARNESS, "node_modules", pkg), join(root, "node_modules", pkg));
+  if (bin) {
+    mkdirSync(join(root, "node_modules/.bin"), { recursive: true });
+    symlinkSync(bin[1], join(root, "node_modules/.bin", bin[0]));
+  }
+}
 
 export function makeRepo(files: Record<string, string> = {}, opts: { init?: boolean; commit?: boolean } = {}): Repo {
   const root = mkdtempSync(join(tmpdir(), "evu-repo-"));
@@ -59,6 +72,15 @@ export function makeRepo(files: Record<string, string> = {}, opts: { init?: bool
       symlinkSync(join(HARNESS, "node_modules/typescript"), join(root, "node_modules/typescript"));
       symlinkSync("../typescript/bin/tsc", join(root, "node_modules/.bin/tsc"));
       return repo;
+    },
+    withVitest: () => {
+      link(root, "vitest", ["vitest", "../vitest/vitest.mjs"]);
+      link(root, "@vitest/coverage-v8");
+      return repo.write("package.json", JSON.stringify({ name: "fixture", type: "module", devDependencies: { vitest: "*", "@vitest/coverage-v8": "*" } }));
+    },
+    withJest: () => {
+      link(root, "jest", ["jest", "../jest/bin/jest.js"]);
+      return repo.write("package.json", JSON.stringify({ name: "fixture", devDependencies: { jest: "*" } }));
     },
     fakeBin: (name, script) => {
       repo.write(`node_modules/.bin/${name}`, `#!/bin/sh\n${script}\n`);

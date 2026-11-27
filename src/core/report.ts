@@ -3,6 +3,7 @@ import type { Finding } from "../checks/types.js";
 export type ReportOptions = {
   maxLines: number;
   attempt?: { n: number; max: number };
+  header?: string[]; // replaces the default "Quality gate failed…" lines (e.g. for `evuality check`)
 };
 
 const PROJECT = "(project)"; // group for findings with no file
@@ -10,7 +11,7 @@ const PROJECT = "(project)"; // group for findings with no file
 /** Format findings for Claude: header, grouped by file, sorted by line, capped at maxLines total. */
 export function formatFindings(findings: Finding[], opts: ReportOptions): string {
   const attempt = opts.attempt ? ` (attempt ${opts.attempt.n}/${opts.attempt.max})` : "";
-  const header = [
+  const header = opts.header ?? [
     `Quality gate failed${attempt}. Fix the root cause.`,
     "Do not add suppression comments, skip tests, or edit harness/lint/test configs.",
     "",
