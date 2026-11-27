@@ -50,8 +50,10 @@ describe("exec", () => {
   });
 
   it("timeout settles even when a process escapes the group (setsid) and keeps the pipe open", async () => {
-    // parent exits; grandchild calls setsid, prints its pid, sleeps holding stdout
-    const script = 'use POSIX; $|=1; fork and exit; POSIX::setsid(); print "$$\\n"; sleep 30';
+    // Grandchild calls setsid, prints its pid, sleeps holding stdout. The parent exits only after the
+    // grandchild has left the group (it waits for the pipe to close), so exec's exit-kill can't race it.
+    const script =
+      'use POSIX; $|=1; pipe(R, W); if (fork) { close W; <R>; exit } close R; POSIX::setsid(); close W; print "$$\\n"; sleep 30';
     const start = Date.now();
     const r = await exec("perl", ["-e", script], { cwd, timeoutMs: 300 });
     const escaped = Number(r.stdout.trim());

@@ -1,7 +1,7 @@
-import { realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename } from "node:path";
 import picomatch from "picomatch";
 import { loadConfigOrDefaults } from "../core/config.js";
+import { toRepoPath } from "../core/paths.js";
 import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
 
 // PreToolUse guard (PLAN §9.1). Pure in-process: no external commands; aim < 100ms.
@@ -52,26 +52,6 @@ function protectedMatcher(patterns: string[]): Matcher {
   const fold = (s: string) => (nocase ? s.toLowerCase() : s);
   const bases = patterns.map((p) => fold(picomatch.scan(p).base)).filter((b) => b !== "");
   return (p) => isMatch(p) || bases.some((b) => b.startsWith(fold(p) + "/"));
-}
-
-/** Realpath of the longest existing prefix, so symlinks and /var vs /private/var resolve the same way. */
-function realish(abs: string): string {
-  const tail: string[] = [];
-  for (let head = abs; ; head = dirname(head)) {
-    try {
-      return join(realpathSync(head), ...tail.reverse());
-    } catch {
-      if (dirname(head) === head) return abs;
-      tail.push(basename(head));
-    }
-  }
-}
-
-/** Repo-relative POSIX path, or null if outside the project (or the root itself). */
-function toRepoPath(p: string, root: string): string | null {
-  const rel = relative(realish(resolve(root)), realish(resolve(root, p)));
-  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
-  return rel.split(sep).join("/");
 }
 
 function checkPath(p: string | undefined, root: string, isProtected: Matcher): string | null {

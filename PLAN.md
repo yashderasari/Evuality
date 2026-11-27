@@ -56,7 +56,7 @@ Claude Code hook ──stdin JSON──▶ evuality hook <guard|post-edit|stop>
                                  report.ts ──▶ exit code + stderr/stdout
 ```
 
-Installation: the harness is its own package. Target repos install it as a dev dependency, using `npm i -D file:../evuality` during development. ESLint, typescript-eslint and the sonarjs plugin are dependencies of the **harness**, not the target repo. TypeScript, Vitest or Jest, knip and jscpd are resolved from the **target repo's** `node_modules`.
+Installation: the harness is its own package. Target repos install it as a dev dependency, using `npm i -D file:../evuality` during development. ESLint, typescript-eslint and the sonarjs plugin are dependencies of the **harness**, not the target repo. They load from the harness's own `node_modules` (resolved from the harness's real path, so a `file:` symlink install works). The harness also ships its own `typescript` (pinned `~6.0`, the newest typescript-eslint 8 supports) because the parser needs it at runtime. The `typecheck` check still uses the **target repo's** TypeScript. Vitest or Jest, knip and jscpd are resolved from the **target repo's** `node_modules`.
 
 ## 4. Package layout
 
@@ -490,7 +490,7 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - Guard input with no `session_id` still blocks a protected write.
 
 ### Phase 2: Post-edit
-**Build:** `eslint/harnessConfig.ts`, `eslintRules.ts`, `postEdit.ts`.
+**Build:** `eslint/harnessConfig.ts`, `eslintRules.ts`, `postEdit.ts`, and the post-edit timing in `doctor --bench` (the Stop check timings come in Phase 6).
 
 **Accept (fixtures):**
 - Clean file: exit 0.
