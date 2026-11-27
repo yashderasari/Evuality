@@ -45,15 +45,25 @@ export type Changes = {
 
 const nulSplit = (s: string) => s.split("\0").filter((x) => x !== "");
 
+/**
+ * The older of the computed base and the session's starting HEAD (their merge-base), so commits made during the
+ * session stay in the diff even on the base branch itself. A start commit that no longer exists is ignored.
+ */
+export async function sessionBase(root: string, base: Base, sessionHead: string | null): Promise<Base> {
+  if (!sessionHead || base.sha === EMPTY_TREE) return base;
+  const older = await tryGit(root, ["merge-base", base.sha, sessionHead]);
+  return older && older !== base.sha ? { sha: older, via: `session start (${sessionHead.slice(0, 12)})` } : base;
+}
+
 /** null when root isn't inside a git repo (every hook then exits 0). */
-export async function changedFiles(root: string, config: Config): Promise<Changes | null> {
+export async function changedFiles(root: string, config: Config, sessionHead: string | null = null): Promise<Changes | null> {
   try {
     await git(root, ["rev-parse", "--is-inside-work-tree"]);
   } catch (e) {
     if (e instanceof NotARepo) return null;
     throw e;
   }
-  const base = await resolveBase(root, config.baseBranch);
+  const base = await sessionBase(root, await resolveBase(root, config.baseBranch), sessionHead);
   const [status, others] = await Promise.all([
     git(root, ["diff", "--name-status", "-z", "--relative", "--no-ext-diff", base.sha]),
     git(root, ["ls-files", "--others", "--exclude-standard", "-z"]),

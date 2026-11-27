@@ -216,6 +216,7 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
    - `git merge-base HEAD origin/<baseBranch>`
    - Fall back to `<baseBranch>`, then `master`, then `HEAD`
    - Return which one was used, for `doctor`
+   - Then take the older of that base and the session's recorded start commit (`sessionHead`, §9.4): their merge-base. Commits made during the session, even directly on the base branch, stay in the diff. A recorded commit that no longer exists is ignored.
 2. Tracked changes: `git diff --name-only -z --diff-filter=ACMR <base>`, which compares the working tree to base
 3. Untracked: `git ls-files --others --exclude-standard -z`
 4. Merge and deduplicate. Split on NUL, never on whitespace.
@@ -231,12 +232,14 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 ## 8. State (`state.ts`)
 
 - Directory: `$(git rev-parse --git-dir)/evuality/`
-- Per session file: `stop-<session_id>.json`, containing `{ "failures": number, "lastPassFingerprint": string | null }`
+- Per session file: `stop-<session_id>.json`, containing `{ "failures": number, "lastPassFingerprint": string | null, "lastWarnFingerprint": string | null, "lastWarning": string | null, "sessionHead": string | null }`
+- Writes merge into the stored state, so Stop never drops `sessionHead`. Unsafe session ids are hashed before use as a file name.
 - **Fingerprint:** SHA256 over:
   - Base SHA
   - `git diff <base>` output
   - Path and contents of each untracked changed file
   - The resolved config JSON
+  - Which typecheck and lint commands would run, so installing a missing tool invalidates a remembered warning
 - Write atomically: write a temp file in the same directory, then rename.
 - Delete state files older than 7 days on each Stop run.
 
@@ -290,6 +293,7 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
    - No git repo, or no changed source, test or protected files: exit 0. (A protected file alone still runs group A, so its warning appears.)
 2. Compute the fingerprint.
    - Equal to `lastPassFingerprint`: exit 0 without running anything.
+   - Equal to `lastWarnFingerprint`: exit 0 with the saved `lastWarning` as the `systemMessage`, without running anything.
 3. **Group A** (cheap, run all, collect results):
    - `protectedDiff`: any protected path in the changed set is a **warning**, not a failure. You may have changed it yourself.
    - `suppressions` on added lines (section 11)
@@ -302,13 +306,23 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
    - `jscpd`
    - Tests and coverage
 6. **Outcome:**
-   - All pass: save the fingerprint, reset `failures` to 0, exit 0 (with a `systemMessage` if there are warnings).
+   - All pass: reset `failures` to 0 and exit 0. With no warnings, save the fingerprint as `lastPassFingerprint`. With warnings (protected files, config error, tool errors under `warn`), save it as `lastWarnFingerprint` with the text as `lastWarning`, and add the `systemMessage`.
    - Failures:
      - Increment `failures`.
-     - If `failures > maxStopRetries`: reset to 0 and exit 0 with `{"systemMessage": "Quality gate still failing after N attempts. Review manually: <short summary>"}`.
+     - If `failures > maxStopRetries`: reset to 0 and exit 0 with `{"systemMessage": "Quality gate still failing after N retries. Review manually: <short summary>"}`, where N is `maxStopRetries`.
      - Otherwise exit 2 with feedback headed `attempt n/max`.
-   - Tool errors: apply `toolErrorPolicy`. Under `block` they count as failures (and toward the retry cap). Under `warn` they go in the `systemMessage`, and the pass is not recorded as `lastPassFingerprint`, so the same code is checked again once the tool works. `skipped` results only appear in `doctor` and `check` output.
+   - Tool errors: apply `toolErrorPolicy`. Under `block` they count as failures (and toward the retry cap). Under `warn` they go in the `systemMessage` and the pass is saved as a warning (above). The fingerprint includes the resolved commands, so the same code is checked again once a missing tool is installed. `skipped` results only appear in `doctor` and `check` output.
 7. Settings `timeout` for Stop: 900 seconds. Each check also has its own timeout. A timeout counts as `error`.
+
+### 9.4 `session-start` (SessionStart)
+
+SessionStart fires on `startup`, `resume`, `clear` and `compact`.
+
+- If the session has no `sessionHead` yet, record `git rev-parse HEAD` in its state file. Never overwrite it, so `resume` and `compact` keep the original start.
+- No git repo, or no commits yet: record nothing (the empty-tree base already covers everything).
+- Always exit 0 with no output. Errors follow §5.2 (exit 0 with a `systemMessage`).
+- Why: on the base branch itself, `merge-base HEAD <base>` is `HEAD`, so a commit made during the session would leave the changed set. Stop diffs against the older of the two (§7).
+- `/clear` starts a new session id, so it records the `HEAD` at that point; commits made before it count as already reviewed.
 
 ## 10. Harness ESLint (`eslintRules.ts`)
 
@@ -404,7 +418,7 @@ Scan added lines in changed source and test files for:
 - File: `.claude/evuality/baseline.json`, protected:
 
 ```json
-{ "version": 1, "createdAt": "...", "keys": { "knip": [], "jscpd": [] } }
+{ "version": 1, "createdAt": "...", "keys": { "knip": [], "jscpd": [], "tsc": [] } }
 ```
 
 - `evuality baseline` runs knip and jscpd on the whole repo and writes all current keys. You run this yourself once at install, and later only on purpose.
@@ -414,7 +428,7 @@ Scan added lines in changed source and test files for:
 
 | Command | Purpose |
 |---|---|
-| `evuality hook guard\|post-edit\|stop` | Hook entry points, read stdin |
+| `evuality hook guard\|post-edit\|stop\|session-start` | Hook entry points, read stdin |
 | `evuality check [--all] [--files a b]` | Run Stop checks manually and print everything. Exit 1 on failures. For you and later CI |
 | `evuality baseline` | Write the baseline |
 | `evuality doctor [--bench]` | Show base branch, resolved tools and versions, config validity, baseline presence. `--bench` times post-edit and each Stop check |
@@ -446,6 +460,11 @@ Scan added lines in changed source and test files for:
     "Stop": [
       {
         "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR\"/node_modules/evuality/dist/cli.js hook stop", "timeout": 900 }]
+      }
+    ],
+    "SessionStart": [
+      {
+        "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR\"/node_modules/evuality/dist/cli.js hook session-start", "timeout": 10 }]
       }
     ]
   }
@@ -528,8 +547,14 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - A missing `tsc` under `warn`: exit 0 with a `systemMessage` naming `typecheck`.
 - With invalid config and valid Stop input that includes `cwd` and `hook_event_name`, a type error still exits 2, and the feedback mentions the config error.
 
+**Phase 3 follow-ups** (`session-start`, `lastWarnFingerprint`):
+- On `main` with no remote, a type error committed during the session still fails Stop.
+- A commit made before a `compact` SessionStart is still checked. `resume` and `compact` never overwrite the recorded `HEAD`.
+- An unchanged repo with a missing `tsc` under `warn` spawns only `git` on the second Stop and repeats the warning. Installing `tsc` reruns the checks.
+- The retry cap message says "still failing after N retries" with N = `maxStopRetries`.
+
 ### Phase 4: Tests and coverage
-**Build:** `coverage/vitest.ts`, `coverage/jest.ts`, and wiring into Stop group B.
+**Build:** `coverage/vitest.ts`, `coverage/jest.ts`, wiring into Stop group B, and the `check` command (§14).
 
 **Accept (one fixture per runner):**
 - A failing test: exit 2 naming the test.
@@ -540,6 +565,7 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 
 ### Phase 5: knip, jscpd and baseline
 **Build:** `knip.ts`, `jscpd.ts`, `baseline.ts`, the `baseline` command.
+- Typecheck findings join the baseline with key `tsc|<code>|<file>|<message hash>`, and only new type errors fail.
 
 **Accept:**
 - An unused export that existed before baselining: pass.
@@ -547,9 +573,11 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - A new duplicate block in a changed file: exit 2.
 - An old duplicate between unchanged files: pass.
 - Unparsable tool output: `error`.
+- A type error that existed before baselining: pass. A new type error: exit 2.
 
 ### Phase 6: Install, bench and trial
 **Build:** the `install` command, `doctor --bench`, README (setup, config, limitations).
+- `install` runs group A once and warns about existing failures, so the first Stop doesn't surprise anyone.
 
 **Accept:**
 - `install` on a repo with existing hooks keeps them and adds ours once. A second run changes nothing.

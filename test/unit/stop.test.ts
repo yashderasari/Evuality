@@ -9,6 +9,14 @@ vi.mock("../../src/core/exec.js", async (importOriginal) => {
 });
 const { exec } = await import("../../src/core/exec.js");
 const { stopSpec } = await import("../../src/hooks/stop.js");
+const { sessionStartSpec } = await import("../../src/hooks/sessionStart.js");
+
+async function sessionStart(repo: Repo, source: "startup" | "resume" | "clear" | "compact", session = "s1") {
+  const out = { stdout: "", stderr: "" };
+  const io: HookIO = { stdout: (s) => (out.stdout += s), stderr: (s) => (out.stderr += s), env: { CLAUDE_PROJECT_DIR: repo.root } };
+  const input = JSON.stringify({ session_id: session, cwd: repo.root, hook_event_name: "SessionStart", source });
+  return { code: await runHook(sessionStartSpec, input, io), ...out };
+}
 
 async function stop(repo: Repo, session = "s1") {
   vi.mocked(exec).mockClear();
@@ -40,7 +48,7 @@ describe("stop (plan Phase 3 acceptance)", { timeout: 60_000 }, () => {
     }
     const fourth = await stop(repo);
     expect(fourth).toMatchObject({ code: 0, stderr: "" });
-    expect(fourth.systemMessage).toMatch(/^Quality gate still failing after 4 attempts\. Review manually: typecheck: 1 \(src\/b\.ts\)/);
+    expect(fourth.systemMessage).toMatch(/^Quality gate still failing after 3 retries\. Review manually: typecheck: 1 \(src\/b\.ts\)/);
 
     expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // cap resets the counter too
     expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/);
@@ -151,7 +159,101 @@ describe("stop (plan Phase 3 acceptance)", { timeout: 60_000 }, () => {
     expect(await stop(repo)).toMatchObject({ code: 0, nonGit: [] });
   });
 
+  it("retry cap message names maxStopRetries", async () => {
+    const repo = tsRepo({ ".claude/evuality/config.json": '{"maxStopRetries":1}' }).write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(2);
+    expect((await stop(repo)).systemMessage).toMatch(/^Quality gate still failing after 1 retries\./);
+  });
+
   it("not a git repo: exit 0 silently", async () => {
     expect(await stop(makeRepo({ "src/a.ts": TYPE_ERROR }, { init: false }))).toMatchObject({ code: 0, stdout: "", stderr: "" });
+  });
+});
+
+describe("session-start: commits made during the session stay checked", { timeout: 60_000 }, () => {
+  it("on main with no remote, a type error committed during the session still fails Stop", async () => {
+    const repo = tsRepo();
+    expect(await sessionStart(repo, "startup")).toEqual({ code: 0, stdout: "", stderr: "" });
+    repo.write("src/d.ts", TYPE_ERROR).commit("add d.ts on main");
+    const r = await stop(repo);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/src\/d\.ts\n\s+1\s+TS2322/);
+    expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/); // Stop's own state writes keep the recorded HEAD
+  });
+
+  it("without a SessionStart record, the base is HEAD and the committed error is invisible (the gap this closes)", async () => {
+    const repo = tsRepo();
+    repo.write("src/d.ts", TYPE_ERROR).commit("add d.ts on main");
+    expect(await stop(repo)).toMatchObject({ code: 0, nonGit: [] });
+  });
+
+  it("a commit made before a compact SessionStart is still checked; resume never overwrites the record", async () => {
+    const repo = tsRepo();
+    await sessionStart(repo, "startup");
+    repo.write("src/d.ts", TYPE_ERROR).commit("before compact");
+    await sessionStart(repo, "compact");
+    await sessionStart(repo, "resume");
+    expect((await stop(repo)).code).toBe(2);
+  });
+
+  it("each session keeps its own start; a later session doesn't see earlier commits", async () => {
+    const repo = tsRepo();
+    await sessionStart(repo, "startup", "early");
+    repo.write("src/d.ts", TYPE_ERROR).commit("x");
+    await sessionStart(repo, "startup", "late");
+    expect((await stop(repo, "early")).code).toBe(2);
+    expect((await stop(repo, "late")).code).toBe(0);
+  });
+
+  it("the older base wins: a feature branch's merge base is kept when it's older than the session start", async () => {
+    const repo = tsRepo();
+    repo.git("checkout", "-q", "-b", "feature");
+    repo.write("src/old.ts", TYPE_ERROR).commit("before the session");
+    await sessionStart(repo, "startup");
+    expect((await stop(repo)).stderr).toMatch(/src\/old\.ts/);
+  });
+
+  it("history rewritten so the recorded HEAD is gone: falls back to the computed base", async () => {
+    const repo = tsRepo();
+    await sessionStart(repo, "startup");
+    const { readState, stateDir, writeState } = await import("../../src/core/state.js");
+    const dir = await stateDir(repo.root);
+    writeState(dir, "s1", { sessionHead: "0123456789abcdef0123456789abcdef01234567" });
+    expect(readState(dir, "s1").sessionHead).toMatch(/^0123/);
+    repo.write("src/b.ts", "export const b = 1;\n");
+    expect(await stop(repo)).toMatchObject({ code: 0, stdout: "", stderr: "" }); // a clean pass, not a swallowed harness error
+  });
+
+  it("not a git repo or no commits yet: session-start records nothing and passes", async () => {
+    expect(await sessionStart(makeRepo({}, { init: false }), "startup")).toEqual({ code: 0, stdout: "", stderr: "" });
+    expect(await sessionStart(makeRepo({ "a.ts": "1;\n" }, { commit: false }), "startup")).toEqual({ code: 0, stdout: "", stderr: "" });
+  });
+});
+
+describe("lastWarnFingerprint: an unchanged repo repeats the saved warning without rerunning", { timeout: 60_000 }, () => {
+  it("missing tsc under warn: the second Stop spawns only git and repeats the warning", async () => {
+    const repo = makeRepo({ "tsconfig.json": TSCONFIG, "src/a.ts": "1;\n" }).write("src/b.ts", "export const b = 1;\n");
+    const first = await stop(repo);
+    expect(first.systemMessage).toMatch(/typecheck could not run/);
+    const second = await stop(repo);
+    expect(second).toMatchObject({ code: 0, stderr: "", nonGit: [] });
+    expect(second.systemMessage).toBe(first.systemMessage);
+  });
+
+  it("installing the missing tool reruns the checks on the same code", async () => {
+    const repo = makeRepo({ "tsconfig.json": TSCONFIG, "src/a.ts": "1;\n" }).write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(0);
+    repo.withTsc();
+    expect((await stop(repo)).code).toBe(2);
+  });
+
+  it("a protected-file warning is repeated too, and a code change reruns the checks", async () => {
+    const repo = tsRepo().write("tsconfig.json", TSCONFIG.replace('"strict":true', '"strict":false'));
+    const first = await stop(repo);
+    expect(first.nonGit).toContain("tsc");
+    const second = await stop(repo);
+    expect(second).toMatchObject({ code: 0, nonGit: [], systemMessage: first.systemMessage });
+    repo.write("src/b.ts", "export const b = 1;\n");
+    expect((await stop(repo)).nonGit).toContain("tsc");
   });
 });

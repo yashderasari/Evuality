@@ -4,11 +4,18 @@ import { join } from "node:path";
 import type { Config } from "./config.js";
 import { git, type Changes } from "./git.js";
 
-// Stop state (PLAN §8): `$(git rev-parse --git-dir)/evuality/stop-<session>.json`.
+// Session state (PLAN §8): `$(git rev-parse --git-dir)/evuality/stop-<session>.json`.
 
-export type StopState = { failures: number; lastPassFingerprint: string | null };
+export type StopState = {
+  failures: number;
+  lastPassFingerprint: string | null;
+  lastWarnFingerprint: string | null; // last pass that came with warnings…
+  lastWarning: string | null; // …and the warning to repeat while nothing changes
+  sessionHead: string | null; // HEAD when the session started (SessionStart); never overwritten
+};
 
-const FRESH: StopState = { failures: 0, lastPassFingerprint: null };
+const FRESH: StopState = { failures: 0, lastPassFingerprint: null, lastWarnFingerprint: null, lastWarning: null, sessionHead: null };
+const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function stateDir(root: string): Promise<string> {
@@ -28,19 +35,24 @@ export function readState(dir: string, sessionId: string): StopState {
     const s = JSON.parse(readFileSync(stateFile(dir, sessionId), "utf8")) as Partial<StopState>;
     return {
       failures: Number.isInteger(s.failures) && (s.failures ?? 0) >= 0 ? (s.failures ?? 0) : 0,
-      lastPassFingerprint: typeof s.lastPassFingerprint === "string" ? s.lastPassFingerprint : null,
+      lastPassFingerprint: str(s.lastPassFingerprint),
+      lastWarnFingerprint: str(s.lastWarnFingerprint),
+      lastWarning: str(s.lastWarning),
+      sessionHead: str(s.sessionHead),
     };
   } catch {
     return { ...FRESH }; // missing or corrupt: start over
   }
 }
 
-/** Atomic: temp file in the same directory, then rename. */
-export function writeState(dir: string, sessionId: string, state: StopState): void {
+/** Merge `update` into the stored state and write atomically (temp file in the same directory, then rename). */
+export function writeState(dir: string, sessionId: string, update: Partial<StopState>): StopState {
   const file = stateFile(dir, sessionId);
+  const next = { ...readState(dir, sessionId), ...update };
   const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-  writeFileSync(tmp, JSON.stringify(state));
+  writeFileSync(tmp, JSON.stringify(next));
   renameSync(tmp, file);
+  return next;
 }
 
 /** Delete state files (and stray temp files) older than 7 days. */
@@ -57,10 +69,11 @@ export function cleanOldState(dir: string, now = Date.now()): void {
 }
 
 /**
- * SHA256 over base SHA, `git diff <base>`, path + contents of every untracked changed file, and the resolved config.
+ * SHA256 over base SHA, `git diff <base>`, path + contents of every untracked changed file, the resolved config,
+ * and `tools` (which commands would run), so installing a missing tool invalidates a remembered warning.
  * null when the diff is too large to hash reliably: then checks always run.
  */
-export async function fingerprint(root: string, changes: Changes, config: Config): Promise<string | null> {
+export async function fingerprint(root: string, changes: Changes, config: Config, tools = ""): Promise<string | null> {
   let diff: string;
   try {
     diff = await git(root, ["diff", "--no-color", "--no-ext-diff", "--relative", "--binary", changes.base.sha]);
@@ -71,5 +84,5 @@ export async function fingerprint(root: string, changes: Changes, config: Config
   for (const f of changes.changed.filter((f) => changes.untracked.has(f))) {
     h.update(`untracked\0${f}\0`).update(readFileSync(join(root, f))).update("\0");
   }
-  return h.update(`config\0${JSON.stringify(config)}`).digest("hex");
+  return h.update(`config\0${JSON.stringify(config)}\0tools\0${tools}`).digest("hex");
 }

@@ -2,12 +2,13 @@ import { runHarnessEslint } from "../checks/eslintRules.js";
 import { projectLint } from "../checks/projectLint.js";
 import { protectedChanges } from "../checks/protectedDiff.js";
 import { scanSuppressions } from "../checks/suppressions.js";
-import { typecheck } from "../checks/typecheck.js";
+import { typecheck, typecheckCommand } from "../checks/typecheck.js";
 import type { CheckResult, Finding } from "../checks/types.js";
 import { loadConfigOrDefaults, type Config } from "../core/config.js";
-import { addedLines, changedFiles, type Changes } from "../core/git.js";
+import { addedLines, changedFiles, NotARepo, type Changes } from "../core/git.js";
 import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
 import { formatFindings } from "../core/report.js";
+import { scriptCommand } from "../core/resolve.js";
 import { cleanOldState, fingerprint, readState, stateDir, writeState } from "../core/state.js";
 
 // Stop (PLAN §9.3). Phase 3: group A only; group B (knip, jscpd, tests/coverage) arrives in Phases 4–5.
@@ -44,17 +45,23 @@ export async function runGroupA(root: string, changes: Changes, config: Config):
 
 export async function stop(input: HookInput, root: string): Promise<HookOutcome> {
   const { config, configError } = loadConfigOrDefaults(root);
-  const changes = await changedFiles(root, config);
-  if (changes === null) return withWarning(PASS, configError); // not a git repo
-  const protectedWarning = protectedChanges(changes, config);
-  if (changes.sourceFiles.length + changes.testFiles.length === 0 && protectedWarning === null) return withWarning(PASS, configError);
-
-  const dir = await stateDir(root);
+  const dir = await stateDir(root).catch((e: unknown) => {
+    if (e instanceof NotARepo) return null;
+    throw e;
+  });
+  if (dir === null) return withWarning(PASS, configError); // not a git repo
   cleanOldState(dir);
   const session = input.session_id ?? "";
   const state = readState(dir, session);
-  const fp = await fingerprint(root, changes, config);
+
+  const changes = await changedFiles(root, config, state.sessionHead);
+  if (changes === null) return withWarning(PASS, configError);
+  const protectedWarning = protectedChanges(changes, config);
+  if (changes.sourceFiles.length + changes.testFiles.length === 0 && protectedWarning === null) return withWarning(PASS, configError);
+
+  const fp = await fingerprint(root, changes, config, toolsFingerprint(root, config));
   if (fp !== null && fp === state.lastPassFingerprint) return withWarning(PASS, configError);
+  if (fp !== null && fp === state.lastWarnFingerprint && state.lastWarning) return { kind: "warn", message: state.lastWarning };
 
   const results = await runGroupA(root, changes, config);
   const warnings = [protectedWarning, configError].filter((w): w is string => w !== null);
@@ -68,20 +75,26 @@ export async function stop(input: HookInput, root: string): Promise<HookOutcome>
   }
 
   if (findings.length === 0) {
-    // Don't remember a pass that skipped a broken tool: once it's fixed, the same code must be checked again.
-    writeState(dir, session, { failures: 0, lastPassFingerprint: errors.length === 0 ? fp : state.lastPassFingerprint });
-    return withWarning(PASS, join(warnings));
+    const warning = join(warnings);
+    // A pass with warnings is remembered separately, so an unchanged repo repeats the warning without rerunning.
+    writeState(dir, session, warning === null ? { failures: 0, lastPassFingerprint: fp } : { failures: 0, lastWarnFingerprint: fp, lastWarning: warning });
+    return withWarning(PASS, warning);
   }
 
   const failures = state.failures + 1;
   if (failures > config.maxStopRetries) {
-    writeState(dir, session, { failures: 0, lastPassFingerprint: state.lastPassFingerprint });
-    const msg = `Quality gate still failing after ${failures} attempts. Review manually: ${summary(findings)}`;
+    writeState(dir, session, { failures: 0 });
+    const msg = `Quality gate still failing after ${config.maxStopRetries} retries. Review manually: ${summary(findings)}`;
     return withWarning({ kind: "warn", message: msg }, join(warnings));
   }
-  writeState(dir, session, { failures, lastPassFingerprint: state.lastPassFingerprint });
+  writeState(dir, session, { failures });
   const report = formatFindings(findings, { maxLines: config.maxFeedbackLines, attempt: { n: failures, max: config.maxStopRetries } });
   return withWarning({ kind: "block", message: report }, join(warnings));
+}
+
+/** Which commands would run: installing a missing tool changes this, so a remembered warning is rechecked. */
+function toolsFingerprint(root: string, config: Config): string {
+  return JSON.stringify([typecheckCommand(root, config), scriptCommand(root, config.commands.lint, "lint")]);
 }
 
 function toolErrorFinding(name: string, reason: string): Finding {

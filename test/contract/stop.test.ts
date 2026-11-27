@@ -47,6 +47,16 @@ describe("stop through the built CLI", { timeout: 60_000 }, () => {
     expect(d.stdout).toMatch(/base\s+[0-9a-f]{12} via merge-base HEAD main/);
   });
 
+  it("hook session-start + a commit on main during the session: Stop still fails it", () => {
+    const repo = tsRepo();
+    const start = cli(repo.root, ["hook", "session-start"], JSON.stringify({ session_id: "s1", cwd: repo.root, hook_event_name: "SessionStart", source: "startup" }));
+    expect(start).toEqual({ code: 0, stdout: "", stderr: "" });
+    repo.write("src/d.ts", "export function d(): number {\n  return 'x';\n}\n").commit("add d.ts");
+    const r = stop(repo.root);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/src\/d\.ts\n\s+2\s+TS2322/);
+  });
+
   it("not a git repo: exit 0, no output", () => {
     expect(stop(makeRepo({ "src/a.ts": "const a: number = 'x';\n" }, { init: false }).root)).toEqual({ code: 0, stdout: "", stderr: "" });
   });

@@ -152,11 +152,15 @@ describe("resolve", () => {
 describe("state", () => {
   it("round-trips atomically, survives corruption, hashes unsafe session ids", () => {
     const dir = mkdtempSync(join(tmpdir(), "evu-state-"));
-    expect(readState(dir, "s")).toEqual({ failures: 0, lastPassFingerprint: null });
+    const fresh = { failures: 0, lastPassFingerprint: null, lastWarnFingerprint: null, lastWarning: null, sessionHead: null };
+    expect(readState(dir, "s")).toEqual(fresh);
     writeState(dir, "s", { failures: 2, lastPassFingerprint: "abc" });
-    expect(readState(dir, "s")).toEqual({ failures: 2, lastPassFingerprint: "abc" });
+    expect(readState(dir, "s")).toEqual({ ...fresh, failures: 2, lastPassFingerprint: "abc" });
+    writeState(dir, "s", { sessionHead: "h1" });
+    writeState(dir, "s", { failures: 0 }); // updates merge: other fields survive
+    expect(readState(dir, "s")).toEqual({ ...fresh, lastPassFingerprint: "abc", sessionHead: "h1" });
     writeFileSync(join(dir, "stop-s.json"), "{ corrupt");
-    expect(readState(dir, "s")).toEqual({ failures: 0, lastPassFingerprint: null });
+    expect(readState(dir, "s")).toEqual(fresh);
     writeState(dir, "../../escape", { failures: 1, lastPassFingerprint: null });
     expect(readState(dir, "../../escape").failures).toBe(1);
   });

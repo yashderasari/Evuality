@@ -12,15 +12,16 @@ import { readStdin, runHook, type HookSpec } from "./core/hookIO.js";
 import { scriptCommand } from "./core/resolve.js";
 import { guardSpec } from "./hooks/guard.js";
 import { postEditSpec } from "./hooks/postEdit.js";
+import { sessionStartSpec } from "./hooks/sessionStart.js";
 import { stopSpec } from "./hooks/stop.js";
 
 // Every hook is a fresh process; caching compiled ESLint/TypeScript code saves ~70ms per post-edit (Node >= 22.1).
 enableCompileCache?.();
 
-const USAGE = "usage: evuality <hook guard|post-edit|stop | doctor [--bench]>";
+const USAGE = "usage: evuality <hook guard|post-edit|stop|session-start | doctor [--bench]>";
 const BASELINE_PATH = ".claude/evuality/baseline.json";
 
-const hooks: Record<string, HookSpec> = { guard: guardSpec, "post-edit": postEditSpec, stop: stopSpec };
+const hooks: Record<string, HookSpec> = { guard: guardSpec, "post-edit": postEditSpec, stop: stopSpec, "session-start": sessionStartSpec };
 
 async function hook(name: string | undefined): Promise<number> {
   const raw = await readStdin().catch(() => ""); // unreadable stdin -> handled as bad input, exit 0
