@@ -1,17 +1,19 @@
 import { z } from "zod";
 
+// Every field optional here; each hook names the fields it actually needs (see runHook `requires`).
 const inputSchema = z.object({
-  session_id: z.string().min(1),
-  cwd: z.string().min(1),
-  hook_event_name: z.string().min(1),
-  tool_name: z.string().optional(),
+  session_id: z.string().min(1).optional(),
+  cwd: z.string().min(1).optional(),
+  hook_event_name: z.string().min(1).optional(),
+  tool_name: z.string().min(1).optional(),
   tool_input: z
-    .object({ file_path: z.string().optional(), command: z.string().optional() })
+    .object({ file_path: z.string().optional(), notebook_path: z.string().optional(), command: z.string().optional() })
     .loose()
     .optional(),
 });
 
 export type HookInput = z.infer<typeof inputSchema>;
+export type HookField = keyof HookInput;
 
 /** What a hook decided. `warn` passes with a systemMessage; `block` exits 2 with stderr. */
 export type HookOutcome =
@@ -31,7 +33,7 @@ const defaultIO: HookIO = {
   env: process.env,
 };
 
-export function parseHookInput(raw: string): HookInput {
+export function parseHookInput(raw: string, requires: readonly HookField[] = []): HookInput {
   if (raw.trim() === "") throw new Error("empty hook input on stdin");
   let json: unknown;
   try {
@@ -41,11 +43,13 @@ export function parseHookInput(raw: string): HookInput {
   }
   const r = inputSchema.safeParse(json);
   if (!r.success) throw new Error(`unexpected hook input: ${r.error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`);
+  const missing = requires.filter((k) => r.data[k] === undefined);
+  if (missing.length > 0) throw new Error(`hook input is missing ${missing.join(", ")}`);
   return r.data;
 }
 
 export function projectRoot(input: HookInput, env: NodeJS.ProcessEnv): string {
-  return env.CLAUDE_PROJECT_DIR || input.cwd;
+  return env.CLAUDE_PROJECT_DIR || input.cwd || process.cwd();
 }
 
 /** Write the outcome per the exit-code contract and return the exit code. Never mixes exit 2 with stdout JSON. */
@@ -64,10 +68,21 @@ export function emit(outcome: HookOutcome, io: HookIO = defaultIO): number {
 
 export type HookHandler = (input: HookInput, root: string) => Promise<HookOutcome>;
 
+export type HookSpec = { name: string; requires: readonly HookField[]; handler: HookHandler };
+
+/** Attach a non-fatal warning (e.g. a config error) to any outcome without changing its exit code. */
+export function withWarning(outcome: HookOutcome, warning: string | null): HookOutcome {
+  if (warning === null) return outcome;
+  if (outcome.kind === "pass") return { kind: "warn", message: warning };
+  if (outcome.kind === "warn") return { kind: "warn", message: `${outcome.message}\n${warning}` };
+  return { kind: "block", message: `${outcome.message}\n\nAlso: ${warning}` };
+}
+
 /** Top-level wrapper for every hook: any harness failure (bad stdin, throw) exits 0 with a systemMessage. */
-export async function runHook(name: string, handler: HookHandler, raw: string, io: HookIO = defaultIO): Promise<number> {
+export async function runHook(spec: HookSpec, raw: string, io: HookIO = defaultIO): Promise<number> {
+  const { name, requires, handler } = spec;
   try {
-    const input = parseHookInput(raw);
+    const input = parseHookInput(raw, requires);
     return emit(await handler(input, projectRoot(input, io.env)), io);
   } catch (e) {
     const msg = e instanceof Error ? e.message : String(e);

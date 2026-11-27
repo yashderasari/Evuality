@@ -21,7 +21,7 @@ export function formatFindings(findings: Finding[], opts: ReportOptions): string
     const k = f.file ?? PROJECT;
     byFile.set(k, [...(byFile.get(k) ?? []), f]);
   }
-  const files = [...byFile.keys()].sort((a, b) => (a === PROJECT ? 1 : b === PROJECT ? -1 : a.localeCompare(b)));
+  const files = [...byFile.keys()].sort((a, b) => (a === PROJECT ? 1 : b === PROJECT ? -1 : a < b ? -1 : a > b ? 1 : 0)); // not localeCompare: same order on every machine
 
   const body: { text: string; finding: boolean }[] = [];
   for (const file of files) {

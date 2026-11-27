@@ -32,6 +32,16 @@ describe("built CLI", () => {
     const r = run(["doctor"], "", root);
     expect(r.status).toBe(1);
     expect(r.stdout).toMatch(/FAIL\s+config\s+Invalid config.*\n\s+\(root\): Unrecognized key.*nope/);
+    expect(r.stdout).toMatch(/thresholds\s+maxLinesPerFile=499 maxCyclomatic=21/); // defaults in effect
+  });
+
+  it("doctor prints resolved thresholds from a partial config", () => {
+    const root = mkdtempSync(join(tmpdir(), "evu-doc-"));
+    mkdirSync(join(root, ".claude/evuality"), { recursive: true });
+    writeFileSync(join(root, ".claude/evuality/config.json"), '{"thresholds":{"maxCyclomatic":15}}');
+    const r = run(["doctor"], "", root);
+    expect(r.status).toBe(0);
+    expect(r.stdout).toMatch(/thresholds\s+maxLinesPerFile=499 maxCyclomatic=15 maxCognitive=21 minCoverage=85 duplicateMinTokens=50/);
   });
 
   it("unknown command -> usage, exit 1", () => {

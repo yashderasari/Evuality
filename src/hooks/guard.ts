@@ -1,0 +1,219 @@
+import { realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import picomatch from "picomatch";
+import { loadConfigOrDefaults } from "../core/config.js";
+import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
+
+// PreToolUse guard (PLAN §9.1). Pure in-process: no external commands; aim < 100ms.
+
+const READ_ONLY = new Set(["cat", "head", "tail", "less", "grep", "rg", "wc", "ls", "jq"]);
+const ALLOWED_GIT = new Set(["diff", "log", "show", "status", "add"]); // add only stages; restore/checkout stay blocked
+const SHELLS = new Set(["sh", "bash", "zsh", "dash"]);
+
+const blockedPath = (p: string) =>
+  `Blocked: ${p} is protected by the quality harness. If this change is needed, stop and ask the user.`;
+const NO_VERIFY = "Blocked: --no-verify skips git hooks. Fix what the hook reports instead, or stop and ask the user.";
+const FORCE_PUSH = "Blocked: force push can overwrite remote history. Stop and ask the user.";
+const DEP_CHANGE =
+  "Blocked: adding or removing dependencies edits package.json, which is protected. Stop and ask the user to make the dependency change.";
+
+// Package manager subcommands that edit package.json when given a package (npm aliases included).
+const DEP_SUBCOMMANDS: Record<string, Set<string>> = {
+  npm: new Set(["i", "in", "install", "add", "uninstall", "un", "remove", "rm", "r", "unlink"]),
+  pnpm: new Set(["add", "remove", "rm", "uninstall", "un"]),
+  yarn: new Set(["add", "remove"]),
+};
+
+export const guardSpec: HookSpec = {
+  name: "guard",
+  requires: ["tool_name", "tool_input"],
+  handler: (input, root) => Promise.resolve(guard(input, root)),
+};
+
+export function guard(input: HookInput, root: string): HookOutcome {
+  const { config, configError } = loadConfigOrDefaults(root);
+  const isProtected = protectedMatcher(config.protectedPaths);
+  const ti = input.tool_input ?? {};
+  const reason =
+    input.tool_name === "Bash"
+      ? checkBash(ti.command ?? "", root, isProtected)
+      : checkPath(ti.file_path ?? ti.notebook_path, root, isProtected);
+  return withWarning(reason ? { kind: "block", message: reason } : { kind: "pass" }, configError);
+}
+
+// ---- paths -------------------------------------------------------------------------------
+
+type Matcher = (repoPath: string) => boolean;
+
+/** Protected if a glob matches, or if the path is a directory containing a literal protected path (e.g. `.claude`). */
+function protectedMatcher(patterns: string[]): Matcher {
+  const nocase = process.platform === "darwin"; // default macOS filesystems are case-insensitive
+  const isMatch = picomatch(patterns, { dot: true, nocase });
+  const fold = (s: string) => (nocase ? s.toLowerCase() : s);
+  const bases = patterns.map((p) => fold(picomatch.scan(p).base)).filter((b) => b !== "");
+  return (p) => isMatch(p) || bases.some((b) => b.startsWith(fold(p) + "/"));
+}
+
+/** Realpath of the longest existing prefix, so symlinks and /var vs /private/var resolve the same way. */
+function realish(abs: string): string {
+  const tail: string[] = [];
+  for (let head = abs; ; head = dirname(head)) {
+    try {
+      return join(realpathSync(head), ...tail.reverse());
+    } catch {
+      if (dirname(head) === head) return abs;
+      tail.push(basename(head));
+    }
+  }
+}
+
+/** Repo-relative POSIX path, or null if outside the project (or the root itself). */
+function toRepoPath(p: string, root: string): string | null {
+  const rel = relative(realish(resolve(root)), realish(resolve(root, p)));
+  if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return null;
+  return rel.split(sep).join("/");
+}
+
+function checkPath(p: string | undefined, root: string, isProtected: Matcher): string | null {
+  const rel = p ? toRepoPath(p, root) : null;
+  return rel !== null && isProtected(rel) ? blockedPath(rel) : null;
+}
+
+// ---- bash --------------------------------------------------------------------------------
+
+type Segment = { words: string[]; targets: string[] }; // targets: output redirect destinations
+type Lexed = { segments: Segment[]; opaque: boolean }; // opaque: $(…), `…` or <(…) we can't see into
+
+const SEPARATORS = new Set([";", "&", "|", "\n", "(", ")"]);
+
+/** Minimal shell lexer: quotes, escapes, separators and output redirects. Best effort by design. */
+export function lex(cmd: string): Lexed {
+  const segments: Segment[] = [];
+  let seg: Segment = { words: [], targets: [] };
+  let word: string | null = null;
+  let quote: "'" | '"' | null = null;
+  let opaque = false;
+  let target = false; // next word is a redirect destination
+  const endWord = () => {
+    if (word !== null) (target ? seg.targets : seg.words).push(word);
+    if (word !== null) target = false;
+    word = null;
+  };
+  const endSeg = () => {
+    endWord();
+    if (seg.words.length > 0 || seg.targets.length > 0) segments.push(seg);
+    seg = { words: [], targets: [] };
+    target = false;
+  };
+
+  for (let i = 0; i < cmd.length; i++) {
+    const c = cmd[i] ?? "";
+    const next = cmd[i + 1] ?? "";
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else word += c;
+    } else if (c === "\\") {
+      word = (word ?? "") + next;
+      i++;
+    } else if (c === "`" || (c === "$" && next === "(")) {
+      opaque = true;
+      word = (word ?? "") + c;
+    } else if (quote === '"') {
+      if (c === '"') quote = null;
+      else word += c;
+    } else if (c === "'" || c === '"') {
+      quote = c;
+      word ??= "";
+    } else if (c === ">" || (c === "&" && next === ">")) {
+      endWord();
+      target = true;
+      if (next === "(") opaque = true;
+      while (/[>&|]/.test(cmd[i + 1] ?? "")) i++; // >>, >|, &>, >&
+    } else if (c === "<") {
+      endWord();
+      if (next === "(") opaque = true;
+    } else if (SEPARATORS.has(c)) {
+      endSeg();
+    } else if (c === " " || c === "\t") {
+      endWord();
+    } else {
+      word = (word ?? "") + c;
+    }
+  }
+  endSeg();
+  return { segments, opaque };
+}
+
+/** Segments, plus the segments of strings handed to `sh -c` / `eval`, which a shell will execute. */
+function deepSegments(cmd: string, depth = 0): Lexed {
+  const top = lex(cmd);
+  if (depth >= 3) return top;
+  const out: Lexed = { segments: [...top.segments], opaque: top.opaque };
+  for (const s of top.segments) {
+    const [w0 = "", w1] = s.words;
+    const nested = SHELLS.has(basename(w0)) && w1 === "-c" ? s.words.slice(2, 3) : w0 === "eval" ? [s.words.slice(1).join(" ")] : [];
+    for (const n of nested) {
+      const inner = deepSegments(n, depth + 1);
+      out.segments.push(...inner.segments);
+      out.opaque ||= inner.opaque;
+    }
+  }
+  return out;
+}
+
+const shortFlagWith = (letter: string) => new RegExp(`^-[a-zA-Z]*${letter}[a-zA-Z]*$`);
+
+/** `npm i foo`, `pnpm add foo`, `yarn remove foo`, `npm pkg set …`. Bare `npm install` / `npm ci` pass; so do global installs. */
+function changesDependencies(words: string[]): boolean {
+  const [pm = "", ...rest] = words;
+  const subs = DEP_SUBCOMMANDS[basename(pm)];
+  if (!subs) return false;
+  const args = rest.filter((w) => !w.startsWith("-"));
+  const [sub = "", ...pkgs] = args;
+  if (basename(pm) === "npm" && sub === "pkg") return pkgs[0] === "set" || pkgs[0] === "delete";
+  const global = rest.includes("-g") || rest.includes("--global");
+  return subs.has(sub) && (basename(pm) !== "npm" || pkgs.length > 0) && !global;
+}
+
+function alwaysBlocked({ words }: Segment): string | null {
+  if (words.includes("--no-verify")) return NO_VERIFY;
+  if (changesDependencies(words)) return DEP_CHANGE;
+  if (basename(words[0] ?? "") !== "git") return null;
+  if (words.includes("commit") && words.some((w) => shortFlagWith("n").test(w))) return NO_VERIFY; // -n = --no-verify
+  const forced = (w: string) => /^--force(-with-lease)?(=.*)?$/.test(w) || shortFlagWith("f").test(w) || /^\+./.test(w);
+  return words.includes("push") && words.some(forced) ? FORCE_PUSH : null;
+}
+
+/** Segments allowed to mention a protected path: read-only commands, plus `git add` (staging doesn't change the file). */
+function isAllowed(s: Segment): boolean {
+  if (s.words.some((w) => w.startsWith("--output"))) return false;
+  const w0 = basename(s.words[0] ?? "");
+  return READ_ONLY.has(w0) || (w0 === "git" && ALLOWED_GIT.has(s.words[1] ?? ""));
+}
+
+// `--file=x` style words; with opaque substitutions also split "$(sed -i x tsconfig.json)" into its parts.
+const PLAIN_SPLIT = /=/;
+const OPAQUE_SPLIT = /[=\s()`$]+/;
+
+function firstProtected(words: string[], root: string, isProtected: Matcher, split = PLAIN_SPLIT): string | null {
+  for (const w of words.flatMap((w) => w.split(split))) {
+    const rel = w ? toRepoPath(w, root) : null;
+    if (rel !== null && isProtected(rel)) return rel;
+  }
+  return null;
+}
+
+export function checkBash(cmd: string, root: string, isProtected: Matcher): string | null {
+  const { segments, opaque } = deepSegments(cmd);
+  for (const s of segments) {
+    const hard = alwaysBlocked(s);
+    if (hard) return hard;
+  }
+  for (const s of segments) {
+    const written = firstProtected(s.targets, root, isProtected); // `… > tsconfig.json`
+    if (written !== null) return blockedPath(written);
+    const p = firstProtected(s.words, root, isProtected, opaque ? OPAQUE_SPLIT : PLAIN_SPLIT);
+    if (p !== null && (opaque || !isAllowed(s))) return blockedPath(p);
+  }
+  return null;
+}

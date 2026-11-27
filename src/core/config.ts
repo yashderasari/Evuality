@@ -5,11 +5,11 @@ import { z } from "zod";
 export const CONFIG_PATH = ".claude/evuality/config.json";
 
 const command = z.array(z.string().min(1)).min(1).nullable().default(null);
-const sec = (d: number) => z.number().positive().default(d);
+const sec = (d: number) => z.number().positive().max(86400).default(d); // setTimeout overflows past ~24.8 days
 const on = z.boolean().default(true);
 
 const schema = z.strictObject({
-  baseBranch: z.string().min(1).default("main"),
+  baseBranch: z.string().regex(/^[^-]/, "must not start with '-'").default("main"), // passed to git as an argument
   toolErrorPolicy: z.enum(["warn", "block"]).default("warn"),
   maxStopRetries: z.number().int().nonnegative().default(3),
   maxFeedbackLines: z.number().int().min(5).default(40),
@@ -29,22 +29,23 @@ const schema = z.strictObject({
     .array(z.string())
     .default(["dist/**", "build/**", "coverage/**", "node_modules/**", "**/*.d.ts", "**/generated/**"]),
   testGlobs: z.array(z.string()).default(["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]),
+  // Config files are protected at any depth (monorepos); harness files only at the root.
   protectedPaths: z
     .array(z.string())
     .default([
       ".claude/settings.json",
       ".claude/settings.local.json",
       ".claude/evuality/**",
-      "eslint.config.*",
-      ".eslintrc*",
-      "tsconfig*.json",
-      "vitest.config.*",
-      "vite.config.*",
-      "jest.config.*",
-      "knip.json",
-      "knip.config.*",
-      ".jscpd.json",
-      "package.json",
+      "**/eslint.config.*",
+      "**/.eslintrc*",
+      "**/tsconfig*.json",
+      "**/vitest.config.*",
+      "**/vite.config.*",
+      "**/jest.config.*",
+      "**/knip.json",
+      "**/knip.config.*",
+      "**/.jscpd.json",
+      "**/package.json",
     ]),
   suppressionAllowlist: z.array(z.strictObject({ file: z.string(), rule: z.string() })).default([]),
   commands: z.strictObject({ typecheck: command, lint: command, test: command }).prefault({}),
@@ -92,4 +93,14 @@ export function loadConfig(root: string): Config {
     throw new ConfigError(`Invalid JSON in ${CONFIG_PATH}: ${(e as Error).message}`);
   }
   return parseConfig(raw);
+}
+
+/** For hooks: an invalid config never disables checks. Fall back to built-in defaults and report the error. */
+export function loadConfigOrDefaults(root: string): { config: Config; configError: string | null } {
+  try {
+    return { config: loadConfig(root), configError: null };
+  } catch (e) {
+    if (!(e instanceof ConfigError)) throw e;
+    return { config: parseConfig({}), configError: `${e.message}\n(using built-in defaults until fixed)` };
+  }
 }

@@ -2,7 +2,7 @@ import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { ConfigError, loadConfig, parseConfig } from "../../src/core/config.js";
+import { ConfigError, loadConfig, loadConfigOrDefaults, parseConfig } from "../../src/core/config.js";
 
 function repoWith(config?: string): string {
   const root = mkdtempSync(join(tmpdir(), "evu-cfg-"));
@@ -28,7 +28,8 @@ describe("config", () => {
     expect(c.commands).toEqual({ typecheck: null, lint: null, test: null });
     expect(c.timeoutsSec.tests).toBe(300);
     expect(c.checks.knip).toBe(true);
-    expect(c.protectedPaths).toContain("package.json");
+    expect(c.protectedPaths).toContain("**/package.json");
+    expect(c.protectedPaths).toContain(".claude/evuality/**");
   });
 
   it("partial nested objects keep sibling defaults", () => {
@@ -47,9 +48,22 @@ describe("config", () => {
   it("rejects wrong types", () => {
     expect(() => parseConfig({ toolErrorPolicy: "ignore" })).toThrow(/toolErrorPolicy/);
     expect(() => parseConfig({ commands: { test: "npm test" } })).toThrow(/commands\.test/);
+    expect(() => parseConfig({ baseBranch: "--output=x" })).toThrow(/baseBranch/);
+    expect(() => parseConfig({ baseBranch: "" })).toThrow(/baseBranch/);
+    expect(() => parseConfig({ timeoutsSec: { tests: 3e6 } })).toThrow(/timeoutsSec\.tests/);
   });
 
   it("bad JSON gives a clear error naming the file", () => {
     expect(() => loadConfig(repoWith("{ nope"))).toThrow(/Invalid JSON in \.claude\/evuality\/config\.json/);
+  });
+
+  it("hooks: invalid config falls back to defaults and reports the error, never disables checks", () => {
+    const disabling = '{"checks":{"typecheck":false},"thresholds":{"maxCyclomatic":999},"oops":1}';
+    for (const text of ["{ nope", disabling]) {
+      const { config, configError } = loadConfigOrDefaults(repoWith(text));
+      expect(config).toEqual(parseConfig({}));
+      expect(configError).toMatch(/config\.json[\s\S]*using built-in defaults/);
+    }
+    expect(loadConfigOrDefaults(repoWith('{"baseBranch":"dev"}'))).toMatchObject({ config: { baseBranch: "dev" }, configError: null });
   });
 });

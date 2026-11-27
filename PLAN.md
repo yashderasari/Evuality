@@ -137,8 +137,10 @@ export type CheckResult =
 - Never mix exit 2 with stdout JSON. If you have violations and warnings together, put the warnings in the stderr text.
 - Wrap each hook entry point in a top level try/catch that implements the last row.
 - Bad or empty stdin counts as a harness error: exit 0 with a `systemMessage`.
-- Fields to read from hook input: `session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input.file_path`, `tool_input.command`.
-- Project root is `$CLAUDE_PROJECT_DIR`, falling back to `cwd`.
+- Fields to read from hook input: `session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input.file_path`, `tool_input.notebook_path`, `tool_input.command`.
+- Each hook requires only the fields it uses. The guard needs `tool_name` and `tool_input`. Missing required fields count as bad stdin.
+- Project root is `$CLAUDE_PROJECT_DIR`, falling back to `cwd`, then `process.cwd()`.
+- Invalid config: report the error in the hook output, continue with built in defaults, and include the config error in the systemMessage (or in stderr if the hook exits 2). Never disable checks because of a config error.
 
 ### 5.3 Feedback format (stderr)
 
@@ -182,11 +184,11 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
     ".claude/settings.json",
     ".claude/settings.local.json",
     ".claude/evuality/**",
-    "eslint.config.*", ".eslintrc*",
-    "tsconfig*.json",
-    "vitest.config.*", "vite.config.*", "jest.config.*",
-    "knip.json", "knip.config.*", ".jscpd.json",
-    "package.json"
+    "**/eslint.config.*", "**/.eslintrc*",
+    "**/tsconfig*.json",
+    "**/vitest.config.*", "**/vite.config.*", "**/jest.config.*",
+    "**/knip.json", "**/knip.config.*", "**/.jscpd.json",
+    "**/package.json"
   ],
   "suppressionAllowlist": [],
   "commands": {
@@ -201,6 +203,7 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 }
 ```
 
+- Config globs are protected at any depth (`**/`), so nested workspace configs are covered. `.claude/**` entries are root only.
 - `package.json` is protected because Claude can loosen scripts or remove the harness there. When it legitimately needs a new dependency, it asks you.
 - `commands.*`: `null` means auto detect. A string array such as `["npm", "run", "typecheck"]` overrides it.
 - Use `picomatch` for globs.
@@ -243,17 +246,26 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 Matchers: `Edit|Write|NotebookEdit` and `Bash`.
 
 **Edit, Write, NotebookEdit:**
-- Normalize `tool_input.file_path` relative to the project root.
+- Normalize `tool_input.file_path` (falling back to `tool_input.notebook_path`) relative to the project root.
 - If it matches `protectedPaths`, exit 2 with: `Blocked: <path> is protected by the quality harness. If this change is needed, stop and ask the user.`
 
 **Bash (best effort, documented as such):**
 - Always block `--no-verify`, `git push --force` or `-f`, and `git push --force-with-lease`.
+- Always block dependency changes, since they edit `package.json`: `npm i|install|uninstall|remove <pkg>` (and npm's aliases such as `add`, `rm`, `un`), `npm pkg set|delete`, `pnpm add|remove`, `yarn add|remove`. Bare `npm install`, `npm ci` and global installs (`-g`) pass.
 - If the command mentions a protected path, split it on `&&`, `||`, `;` and `|`.
   - Allow it only if every segment that mentions the path starts with a read only command: `cat`, `head`, `tail`, `less`, `grep`, `rg`, `wc`, `ls`, `jq`, `git diff`, `git log`, `git show`, `git status`.
+  - `git add` is also allowed: staging doesn't change the file. `git restore` and `git checkout -- <path>` stay blocked.
   - Otherwise block with the same message.
+- These refinements of the two rules above are part of the guard:
+  1. `git commit -n` counts as `--no-verify`, and `git push <remote> +<ref>` counts as a force push.
+  2. Strings run by `sh|bash|zsh|dash -c` or `eval` are parsed and checked as commands too.
+  3. If the command contains `$(…)`, backticks or `<(…)`, any mention of a protected path blocks, because the guard can't see what the substitution does.
+  4. A `--output…` argument makes a segment a write, even for a read only command (`git diff --output=tsconfig.json`).
+  5. A directory that contains a protected path counts as protected (`rm -rf .claude`).
+  6. Output redirects are judged by their target: `cat tsconfig.json > /tmp/out` is allowed, `… > tsconfig.json` is blocked.
 - No other checks. Section 9.3 has the backstop.
 
-**Budget:** under 100ms, no external processes.
+**Budget:** aim for under 100ms, no external processes. Tests assert that no process is spawned and that the whole hook process stays under a 250ms ceiling.
 
 ### 9.2 `post-edit` (PostToolUse)
 
@@ -469,7 +481,13 @@ If `node_modules` is missing, the command fails with a non blocking error, which
   - `echo {} > tsconfig.json`: exit 2
   - `git commit --no-verify -m x`: exit 2
   - `npm test`: exit 0
-- Runs in under 100ms.
+- Nested configs such as `packages/a/tsconfig.json`: exit 2. `.claude/` files outside the root: exit 0.
+- `git add` on a protected path: exit 0. `git restore <path>` and `git checkout -- <path>`: exit 2.
+- Dependency changes (`npm i <pkg>`, `npm uninstall <pkg>`, `npm pkg set`, `pnpm add|remove`, `yarn add|remove`): exit 2. Bare `npm install` and `npm ci`: exit 0.
+- No external process is spawned (asserted with a `child_process` spy), and the whole hook process finishes under 250ms.
+- With invalid config, a write to `tsconfig.json` still exits 2, and the output mentions the config error.
+- NotebookEdit on a protected path (`notebook_path`): exit 2.
+- Guard input with no `session_id` still blocks a protected write.
 
 ### Phase 2: Post-edit
 **Build:** `eslint/harnessConfig.ts`, `eslintRules.ts`, `postEdit.ts`.
@@ -489,6 +507,8 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 
 ### Phase 3: Git, state and Stop (group A)
 **Build:** `git.ts`, `state.ts`, `suppressions.ts`, `protectedDiff.ts`, `typecheck.ts`, `projectLint.ts`, `stop.ts` (group A only).
+- `exec` caps each output stream at 10 MB and sets `truncated: true`. Adapters treat truncated output as `error`.
+- `resolve.ts` detects a bad working directory, so it isn't reported as a missing binary.
 
 **Accept (temp git repos with a `main` branch):**
 - Changed file detection includes:
@@ -505,6 +525,7 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - `.skip(` in a test: exit 2.
 - A changed protected file: exit 0 with a warning.
 - A missing `tsc` under `warn`: exit 0 with a `systemMessage` naming `typecheck`.
+- With invalid config and valid Stop input that includes `cwd` and `hook_event_name`, a type error still exits 2, and the feedback mentions the config error.
 
 ### Phase 4: Tests and coverage
 **Build:** `coverage/vitest.ts`, `coverage/jest.ts`, and wiring into Stop group B.

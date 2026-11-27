@@ -37,17 +37,26 @@ export function exec(cmd: string, args: string[], opts: ExecOptions): Promise<Ex
       }
     };
 
+    let grace: NodeJS.Timeout | undefined;
     const timer = setTimeout(() => {
       timedOut = true;
       killGroup();
+      // A process that left our group (setsid) can keep the pipes open forever: stop waiting for 'close'.
+      grace = setTimeout(() => finish(null), 1000);
     }, opts.timeoutMs);
 
     const finish = (code: number | null): void => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      clearTimeout(grace);
+      child.stdout.destroy();
+      child.stderr.destroy();
       resolve({ code, stdout, stderr, timedOut, spawnError });
     };
+
+    // Child done: reap leftover grandchildren so they can't hold the pipes and turn a finished run into a timeout.
+    child.on("exit", killGroup);
 
     child.on("error", (err: NodeJS.ErrnoException) => {
       spawnError = err.code ? `${err.code}: ${err.message}` : err.message;

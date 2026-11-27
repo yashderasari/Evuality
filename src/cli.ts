@@ -1,19 +1,20 @@
 #!/usr/bin/env node
 import { existsSync } from "node:fs";
 import { join } from "node:path";
-import { CONFIG_PATH, loadConfig } from "./core/config.js";
-import { readStdin, runHook, type HookHandler } from "./core/hookIO.js";
+import { CONFIG_PATH, loadConfigOrDefaults } from "./core/config.js";
+import { readStdin, runHook, type HookSpec } from "./core/hookIO.js";
+import { guardSpec } from "./hooks/guard.js";
 
 const USAGE = "usage: evuality <hook guard|post-edit|stop | doctor>";
 const BASELINE_PATH = ".claude/evuality/baseline.json";
 
-// Filled in by later phases (guard, post-edit, stop).
-const hooks: Record<string, HookHandler> = {};
+// post-edit and stop arrive in later phases.
+const hooks: Record<string, HookSpec> = { guard: guardSpec };
 
 async function hook(name: string | undefined): Promise<number> {
   const raw = await readStdin().catch(() => ""); // unreadable stdin -> handled as bad input, exit 0
-  const handler = name ? hooks[name] : undefined;
-  return runHook(name ?? "?", handler ?? (() => Promise.reject(new Error(`unknown hook '${name ?? ""}'`))), raw);
+  const unknown: HookSpec = { name: name ?? "?", requires: [], handler: () => Promise.reject(new Error(`unknown hook '${name ?? ""}'`)) };
+  return runHook((name && hooks[name]) || unknown, raw);
 }
 
 function doctor(root: string): number {
@@ -23,14 +24,15 @@ function doctor(root: string): number {
 
   line("ok", "node", process.version);
   line("ok", "root", root);
-  try {
-    const cfg = loadConfig(root);
-    line("ok", "config", existsSync(join(root, CONFIG_PATH)) ? `${CONFIG_PATH} valid` : "no config file, using defaults");
-    line("ok", "baseBranch", `${cfg.baseBranch} (configured; resolution not implemented yet)`);
-  } catch (e) {
+  const { config: cfg, configError } = loadConfigOrDefaults(root);
+  if (configError) {
     ok = false;
-    line("FAIL", "config", (e as Error).message);
+    line("FAIL", "config", configError);
+  } else {
+    line("ok", "config", existsSync(join(root, CONFIG_PATH)) ? `${CONFIG_PATH} valid` : "no config file, using defaults");
   }
+  line("ok", "baseBranch", `${cfg.baseBranch} (configured; resolution not implemented yet)`);
+  line("ok", "thresholds", Object.entries(cfg.thresholds).map(([k, v]) => `${k}=${v}`).join(" "));
   if (existsSync(join(root, BASELINE_PATH))) line("ok", "baseline", BASELINE_PATH);
   else line("warn", "baseline", `missing ${BASELINE_PATH}: every knip/jscpd finding counts as new. Run \`evuality baseline\`.`);
   return ok ? 0 : 1;

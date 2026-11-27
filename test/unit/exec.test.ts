@@ -41,4 +41,22 @@ describe("exec", () => {
     for (let i = 0; i < 20 && alive(grandchild); i++) await new Promise((res) => setTimeout(res, 50));
     expect(alive(grandchild)).toBe(false);
   });
+
+  it("child exits while a grandchild holds the pipe: returns at once, not as a timeout", async () => {
+    const start = Date.now();
+    const r = await exec("sh", ["-c", "sleep 30 & echo done; exit 0"], { cwd, timeoutMs: 5000 });
+    expect(r).toMatchObject({ code: 0, stdout: "done\n", timedOut: false });
+    expect(Date.now() - start).toBeLessThan(2000);
+  });
+
+  it("timeout settles even when a process escapes the group (setsid) and keeps the pipe open", async () => {
+    // parent exits; grandchild calls setsid, prints its pid, sleeps holding stdout
+    const script = 'use POSIX; $|=1; fork and exit; POSIX::setsid(); print "$$\\n"; sleep 30';
+    const start = Date.now();
+    const r = await exec("perl", ["-e", script], { cwd, timeoutMs: 300 });
+    const escaped = Number(r.stdout.trim());
+    if (escaped > 0) process.kill(escaped, "SIGKILL"); // test cleanup
+    expect(r.timedOut).toBe(true);
+    expect(Date.now() - start).toBeLessThan(3000);
+  });
 });
