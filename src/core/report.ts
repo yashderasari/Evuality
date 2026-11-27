@@ -1,0 +1,54 @@
+import type { Finding } from "../checks/types.js";
+
+export type ReportOptions = {
+  maxLines: number;
+  attempt?: { n: number; max: number };
+};
+
+const PROJECT = "(project)"; // group for findings with no file
+
+/** Format findings for Claude: header, grouped by file, sorted by line, capped at maxLines total. */
+export function formatFindings(findings: Finding[], opts: ReportOptions): string {
+  const attempt = opts.attempt ? ` (attempt ${opts.attempt.n}/${opts.attempt.max})` : "";
+  const header = [
+    `Quality gate failed${attempt}. Fix the root cause.`,
+    "Do not add suppression comments, skip tests, or edit harness/lint/test configs.",
+    "",
+  ];
+
+  const byFile = new Map<string, Finding[]>();
+  for (const f of findings) {
+    const k = f.file ?? PROJECT;
+    byFile.set(k, [...(byFile.get(k) ?? []), f]);
+  }
+  const files = [...byFile.keys()].sort((a, b) => (a === PROJECT ? 1 : b === PROJECT ? -1 : a.localeCompare(b)));
+
+  const body: { text: string; finding: boolean }[] = [];
+  for (const file of files) {
+    body.push({ text: file, finding: false });
+    const sorted = [...(byFile.get(file) ?? [])].sort((a, b) => (a.line ?? 0) - (b.line ?? 0));
+    for (const f of sorted) {
+      const line = String(f.line ?? "-").padStart(4);
+      body.push({ text: `${line}  ${f.rule.padEnd(20)} ${oneLine(f.message)}`, finding: true });
+    }
+  }
+
+  if (header.length + body.length <= opts.maxLines) {
+    return [...header, ...body.map((b) => b.text)].join("\n");
+  }
+
+  const room = Math.max(0, opts.maxLines - header.length - 2); // reserve blank + "more" line
+  const kept = body.slice(0, room);
+  while (kept.length > 0 && !kept[kept.length - 1]?.finding) kept.pop(); // no dangling file header
+  const shown = kept.filter((b) => b.finding).length;
+  return [
+    ...header,
+    ...kept.map((b) => b.text),
+    "",
+    `…and ${findings.length - shown} more findings (run \`npx evuality check\` to see all)`,
+  ].join("\n");
+}
+
+function oneLine(s: string): string {
+  return s.replace(/\s*\n\s*/g, " ⏎ ");
+}

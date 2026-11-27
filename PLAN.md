@@ -1,0 +1,550 @@
+# Claude Code Quality Harness: v1 Plan
+
+## 0. Instructions for the coding agent
+
+- Build one phase at a time. Stop after each phase and report what was built, what was tested and anything left unresolved.
+- Write tests for each module before or alongside it. A phase is done only when its acceptance tests pass and `npm run check` passes.
+- Don't add features, languages, commands or config options that aren't in this plan. If something looks missing, list it in your phase report.
+- Run external tools with `spawn` and an argument array, never a shell string.
+- Every external tool can be missing, crash, hang or change its output format. Handle all four.
+- Where this plan names a CLI flag or JSON output shape, check it against the installed tool version first. If they differ, adapt and note it in your report.
+- Platform: macOS and Linux. Windows is out of scope for v1.
+
+## 1. Goal
+
+A deterministic quality gate for Claude Code, built on hooks, for TypeScript and JavaScript repos. It:
+
+1. Blocks Claude from loosening the gate (editing configs, adding suppression comments)
+2. Checks each file right after Claude edits it
+3. Stops Claude from ending a turn while changed code fails the checks
+4. Reports tool problems visibly instead of silently skipping them
+
+Not in v1: an interactive setup wizard, global install, CI generation, Git hook integration, mutation testing in hooks, Halstead, CRAP and other languages.
+
+## 2. Thresholds
+
+All `max` values are inclusive. A value equal to `max` passes.
+
+| Metric | Config key | Default | Where |
+|---|---|---|---|
+| Lines per file | `maxLinesPerFile` | 499 | post-edit, stop |
+| Cyclomatic complexity per function | `maxCyclomatic` | 21 | post-edit, stop |
+| Cognitive complexity per function | `maxCognitive` | 21 | post-edit, stop |
+| Explicit `any` | (always 0) | 0 | post-edit, stop |
+| Type errors | (always 0) | 0 | stop |
+| New suppression comments | (always 0, allowlist available) | 0 | stop |
+| New dead code (knip) | (always 0 new) | 0 | stop |
+| New duplicate blocks (jscpd) | `duplicateMinTokens` | 50 tokens | stop |
+| Line coverage per changed source file | `minCoverage` | 85 | stop |
+| Failing tests | (always 0) | 0 | stop |
+
+`unknown` is allowed. It's the safe alternative to `any`.
+
+## 3. Architecture
+
+One Node CLI, `evuality`, with three hook entry points that share the same core.
+
+```
+Claude Code hook ──stdin JSON──▶ evuality hook <guard|post-edit|stop>
+                                    │
+                    ┌───────────────┼────────────────┐
+                    ▼               ▼                ▼
+                 config.ts       git.ts           state.ts
+                    │               │                │
+                    └──────▶ checks/* (adapters) ◀───┘
+                                    │
+                                 report.ts ──▶ exit code + stderr/stdout
+```
+
+Installation: the harness is its own package. Target repos install it as a dev dependency, using `npm i -D file:../evuality` during development. ESLint, typescript-eslint and the sonarjs plugin are dependencies of the **harness**, not the target repo. TypeScript, Vitest or Jest, knip and jscpd are resolved from the **target repo's** `node_modules`.
+
+## 4. Package layout
+
+```
+evuality/
+├── package.json            # "bin": { "evuality": "dist/cli.js" }, type: module
+├── tsconfig.json           # strict: true
+├── src/
+│   ├── cli.ts              # command routing
+│   ├── hooks/
+│   │   ├── guard.ts        # PreToolUse
+│   │   ├── postEdit.ts     # PostToolUse
+│   │   └── stop.ts         # Stop
+│   ├── core/
+│   │   ├── config.ts       # load, validate (zod), apply defaults
+│   │   ├── git.ts          # base resolution, changed files
+│   │   ├── state.ts        # retry counter, last pass fingerprint
+│   │   ├── exec.ts         # spawn with timeout, kill tree, capture output
+│   │   ├── resolve.ts      # find binaries in target node_modules
+│   │   ├── baseline.ts     # read/write/diff baseline findings
+│   │   ├── hookIO.ts       # parse stdin, emit exit codes and JSON
+│   │   └── report.ts       # format findings, cap length
+│   ├── checks/
+│   │   ├── types.ts        # Finding, CheckResult
+│   │   ├── eslintRules.ts  # LOC, complexity, cognitive, any
+│   │   ├── suppressions.ts
+│   │   ├── protectedDiff.ts
+│   │   ├── typecheck.ts
+│   │   ├── projectLint.ts
+│   │   ├── knip.ts
+│   │   ├── jscpd.ts
+│   │   └── coverage/
+│   │       ├── vitest.ts
+│   │       └── jest.ts
+│   └── eslint/harnessConfig.ts
+├── templates/
+│   ├── settings.json
+│   └── config.json
+└── test/
+    ├── unit/
+    ├── contract/           # pipe hook JSON into the built CLI, assert exit/stdout/stderr
+    └── fixtures/           # helpers that create temp git repos
+```
+
+## 5. Core contracts
+
+### 5.1 Check result
+
+```ts
+export type Finding = {
+  checkId: string;      // "eslint", "knip", ...
+  file?: string;        // repo relative POSIX path
+  line?: number;
+  rule: string;         // "complexity", "unused-export", ...
+  message: string;
+  key: string;          // stable identity for baselines, no line numbers
+};
+
+export type CheckResult =
+  | { status: "pass" }
+  | { status: "fail"; findings: Finding[] }
+  | { status: "error"; reason: string }    // missing, crashed, timed out, unparsable output
+  | { status: "skipped"; reason: string }; // not applicable (no test runner, no files)
+```
+
+**Key rule:** an adapter decides `fail` vs `error` by parsing the tool's output, not from its exit code alone. Example: tsc output with `error TS1234` lines is `fail`. A nonzero exit with no diagnostics is `error`.
+
+### 5.2 Hook I/O and exit codes
+
+| Situation | Exit | Output |
+|---|---|---|
+| Everything passes | 0 | nothing |
+| Pass, with warnings (tool error under `warn`, retry cap hit, protected file changed) | 0 | stdout: `{"systemMessage": "..."}` |
+| Real violations | 2 | stderr: formatted findings |
+| Tool error under `block` policy | 2 | stderr: reason and how to fix the tool |
+| Hook itself throws | 0 | stdout `systemMessage` with the error. Never block on harness bugs |
+
+- Never mix exit 2 with stdout JSON. If you have violations and warnings together, put the warnings in the stderr text.
+- Wrap each hook entry point in a top level try/catch that implements the last row.
+- Bad or empty stdin counts as a harness error: exit 0 with a `systemMessage`.
+- Fields to read from hook input: `session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_input.file_path`, `tool_input.command`.
+- Project root is `$CLAUDE_PROJECT_DIR`, falling back to `cwd`.
+
+### 5.3 Feedback format (stderr)
+
+```
+Quality gate failed (attempt 2/3). Fix the root cause.
+Do not add suppression comments, skip tests, or edit harness/lint/test configs.
+
+src/api/user.ts
+  42  complexity           Function 'handle' has complexity 27 (max 21)
+  88  no-explicit-any      Unexpected any
+src/util/fmt.ts
+  -   coverage             61.2% lines covered (min 85)
+
+…and 7 more findings (run `npx evuality check` to see all)
+```
+
+- Group by file, sort by line.
+- Cap at `maxFeedbackLines` (default 40) to save context.
+
+## 6. Config
+
+Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an error. A missing file means use defaults.
+
+```json
+{
+  "baseBranch": "main",
+  "toolErrorPolicy": "warn",
+  "maxStopRetries": 3,
+  "maxFeedbackLines": 40,
+  "thresholds": {
+    "maxLinesPerFile": 499,
+    "maxCyclomatic": 21,
+    "maxCognitive": 21,
+    "minCoverage": 85,
+    "duplicateMinTokens": 50
+  },
+  "sourceExtensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
+  "ignore": ["dist/**", "build/**", "coverage/**", "node_modules/**", "**/*.d.ts", "**/generated/**"],
+  "testGlobs": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"],
+  "protectedPaths": [
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".claude/evuality/**",
+    "eslint.config.*", ".eslintrc*",
+    "tsconfig*.json",
+    "vitest.config.*", "vite.config.*", "jest.config.*",
+    "knip.json", "knip.config.*", ".jscpd.json",
+    "package.json"
+  ],
+  "suppressionAllowlist": [],
+  "commands": {
+    "typecheck": null,
+    "lint": null,
+    "test": null
+  },
+  "timeoutsSec": { "eslint": 30, "typecheck": 120, "lint": 120, "knip": 120, "jscpd": 60, "tests": 300 },
+  "checks": {
+    "typecheck": true, "projectLint": true, "knip": true, "jscpd": true, "coverage": true
+  }
+}
+```
+
+- `package.json` is protected because Claude can loosen scripts or remove the harness there. When it legitimately needs a new dependency, it asks you.
+- `commands.*`: `null` means auto detect. A string array such as `["npm", "run", "typecheck"]` overrides it.
+- Use `picomatch` for globs.
+
+## 7. Changed files (`git.ts`)
+
+"Changed" means everything that differs from the merge base with the base branch, committed or not. Committing doesn't get code past the gate.
+
+1. Base:
+   - `git merge-base HEAD origin/<baseBranch>`
+   - Fall back to `<baseBranch>`, then `master`, then `HEAD`
+   - Return which one was used, for `doctor`
+2. Tracked changes: `git diff --name-only -z --diff-filter=ACMR <base>`, which compares the working tree to base
+3. Untracked: `git ls-files --others --exclude-standard -z`
+4. Merge and deduplicate. Split on NUL, never on whitespace.
+5. Keep paths that exist on disk, have a source extension and don't match `ignore`.
+6. Split the result into `sourceFiles` and `testFiles` using `testGlobs`.
+7. Not a git repo: return `null`. Every hook then exits 0 silently.
+
+**Added lines** (for the suppression scan):
+- Tracked files: parse `git diff -U0 <base> -- <file>`
+- Untracked files: every line counts as added
+
+## 8. State (`state.ts`)
+
+- Directory: `$(git rev-parse --git-dir)/evuality/`
+- Per session file: `stop-<session_id>.json`, containing `{ "failures": number, "lastPassFingerprint": string | null }`
+- **Fingerprint:** SHA256 over:
+  - Base SHA
+  - `git diff <base>` output
+  - Path and contents of each untracked source file
+  - The resolved config JSON
+- Write atomically: write a temp file in the same directory, then rename.
+- Delete state files older than 7 days on each Stop run.
+
+## 9. Hooks
+
+### 9.1 `guard` (PreToolUse)
+
+Matchers: `Edit|Write|NotebookEdit` and `Bash`.
+
+**Edit, Write, NotebookEdit:**
+- Normalize `tool_input.file_path` relative to the project root.
+- If it matches `protectedPaths`, exit 2 with: `Blocked: <path> is protected by the quality harness. If this change is needed, stop and ask the user.`
+
+**Bash (best effort, documented as such):**
+- Always block `--no-verify`, `git push --force` or `-f`, and `git push --force-with-lease`.
+- If the command mentions a protected path, split it on `&&`, `||`, `;` and `|`.
+  - Allow it only if every segment that mentions the path starts with a read only command: `cat`, `head`, `tail`, `less`, `grep`, `rg`, `wc`, `ls`, `jq`, `git diff`, `git log`, `git show`, `git status`.
+  - Otherwise block with the same message.
+- No other checks. Section 9.3 has the backstop.
+
+**Budget:** under 100ms, no external processes.
+
+### 9.2 `post-edit` (PostToolUse)
+
+Matcher: `Edit|Write`.
+
+1. Get `tool_input.file_path`. Exit 0 silently if:
+   - It's missing or doesn't exist
+   - It has no source extension
+   - It matches `ignore`
+2. Run harness ESLint (section 10) on that one file.
+3. Results:
+   - Findings: exit 2 with formatted findings for that file only
+   - ESLint throws: apply `toolErrorPolicy`
+4. **Budget:** aim for under 1.5s and log a warning past 3s. Measure with `doctor --bench`.
+
+### 9.3 `stop` (Stop)
+
+Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude Code also has its own block cap (8 by default) as a final backstop.
+
+1. Load config, resolve changed files.
+   - No git repo, or no changed source or test files: exit 0.
+2. Compute the fingerprint.
+   - Equal to `lastPassFingerprint`: exit 0 without running anything.
+3. **Group A** (cheap, run all, collect results):
+   - `protectedDiff`: any protected path in the changed set is a **warning**, not a failure. You may have changed it yourself.
+   - `suppressions` on added lines (section 11)
+   - Harness ESLint on all changed source and test files. This catches files written through Bash.
+   - `typecheck`
+   - `projectLint` (only if a `lint` script exists or a command is configured)
+4. If group A has failures, skip group B and report.
+5. **Group B** (expensive):
+   - `knip`
+   - `jscpd`
+   - Tests and coverage
+6. **Outcome:**
+   - All pass: save the fingerprint, reset `failures` to 0, exit 0 (with a `systemMessage` if there are warnings).
+   - Failures:
+     - Increment `failures`.
+     - If `failures > maxStopRetries`: reset to 0 and exit 0 with `{"systemMessage": "Quality gate still failing after N attempts. Review manually: <short summary>"}`.
+     - Otherwise exit 2 with feedback headed `attempt n/max`.
+   - Tool errors: apply `toolErrorPolicy`. `skipped` results only appear in `doctor` and `check` output.
+7. Settings `timeout` for Stop: 900 seconds. Each check also has its own timeout. A timeout counts as `error`.
+
+## 10. Harness ESLint (`eslintRules.ts`)
+
+- Use the `ESLint` Node API from the harness's own dependencies with:
+  - `overrideConfigFile: true` and the harness flat config only (ignore the project's config here)
+  - `allowInlineConfig: false`, so `eslint-disable` comments have no effect
+  - `cwd` set to the project root
+- Parser: `typescript-eslint` without type information, to keep it fast.
+- Rules (values from config):
+
+```js
+{
+  "max-lines": ["error", { max: maxLinesPerFile, skipBlankLines: false, skipComments: false }],
+  "complexity": ["error", { max: maxCyclomatic }],
+  "sonarjs/cognitive-complexity": ["error", maxCognitive],
+  "@typescript-eslint/no-explicit-any": "error",
+  "@typescript-eslint/ban-ts-comment": ["error", { "ts-expect-error": "allow-with-description", minimumDescriptionLength: 10 }]
+}
+```
+
+- Parse errors (`fatal: true`) count as `fail` findings, since Claude wrote broken code.
+- Exceptions from the API count as `error`.
+- `key` format: `eslint|<rule>|<file>|<function name or line>`
+
+## 11. Suppression scan (`suppressions.ts`)
+
+Scan added lines in changed source and test files for:
+
+| Pattern | Rule |
+|---|---|
+| `eslint-disable` (any form) | `no-eslint-disable` |
+| `@ts-ignore`, `@ts-nocheck` | `no-ts-suppress` |
+| `istanbul ignore`, `c8 ignore`, `v8 ignore` | `no-coverage-ignore` |
+| `.skip(`, `.only(`, `.todo(`, `xit(`, `xdescribe(`, `test.fails(` | `no-test-skip` |
+
+- Entries in `suppressionAllowlist` (`{ "file": glob, "rule": string }`) are exempt.
+- Match with regexes and keep false positives low: only match inside comments for the comment patterns.
+
+## 12. Project checks
+
+### 12.1 `typecheck`
+1. Command order:
+   - `commands.typecheck`
+   - `typecheck` script in package.json
+   - `<repo>/node_modules/.bin/tsc --noEmit -p tsconfig.json` (if `tsconfig.json` exists)
+   - Otherwise `skipped`
+2. Parse `file(line,col): error TSxxxx: msg` lines into findings.
+3. Nonzero exit with no parsed errors counts as `error`.
+4. Report **all** type errors, not just those in changed files. A change can break other files.
+
+### 12.2 `projectLint`
+1. Run `commands.lint` or the `lint` script.
+2. Exit 0 is `pass`.
+3. Nonzero exit: `fail`, with the last 30 lines of output as one finding.
+4. Spawn failure or timeout: `error`.
+
+### 12.3 `knip` (whole repo, against a baseline)
+1. Run `<repo>/node_modules/.bin/knip --reporter json --no-progress`.
+2. Normalize issues to `key = knip|<issueType>|<file>|<symbol>`.
+3. `fail` on findings whose key isn't in the baseline.
+4. Missing binary or unparsable JSON counts as `error`.
+
+### 12.4 `jscpd` (whole repo, against a baseline)
+1. Run with:
+   - `--min-tokens <duplicateMinTokens>`
+   - `--reporters json --output <tmpdir>`
+   - `--ignore` from config plus `testGlobs`
+   - `--silent`
+2. Parse the JSON report.
+3. Keep duplicate pairs where at least one side is a changed file.
+4. `key = jscpd|<fileA>|<fileB>|<hash of fragment>`, with files sorted. Fail on keys not in the baseline.
+
+### 12.5 Tests and coverage
+
+**Detection:** Vitest if it's in dependencies or devDependencies, else Jest, else `skipped`. `commands.test` overrides detection but still needs the JSON outputs below.
+
+**Vitest:**
+1. Run `vitest run --coverage --coverage.reporter=json-summary --reporter=json --outputFile=<tmp>/results.json`
+2. Add `--coverage.include=<file>` for each changed source file, so untested files report 0%.
+3. Confirm the flags against the installed Vitest version.
+
+**Jest:**
+1. Run `jest --ci --json --outputFile=<tmp>/results.json --coverage --coverageReporters=json-summary`
+2. Add `--collectCoverageFrom=<file>` for each changed source file.
+
+**Evaluation:**
+- Results file missing or unparsable: `error`.
+- `numFailedTests > 0`: `fail`, listing up to 10 failing test names with their first error line.
+- Each changed source file (excluding tests) with line coverage below `minCoverage`, or missing from the summary: `fail`.
+
+## 13. Baseline (`baseline.ts`)
+
+- File: `.claude/evuality/baseline.json`, protected:
+
+```json
+{ "version": 1, "createdAt": "...", "keys": { "knip": [], "jscpd": [] } }
+```
+
+- `evuality baseline` runs knip and jscpd on the whole repo and writes all current keys. You run this yourself once at install, and later only on purpose.
+- A missing baseline counts as empty, so every current finding is "new". `doctor` warns about this.
+
+## 14. CLI commands
+
+| Command | Purpose |
+|---|---|
+| `evuality hook guard\|post-edit\|stop` | Hook entry points, read stdin |
+| `evuality check [--all] [--files a b]` | Run Stop checks manually and print everything. Exit 1 on failures. For you and later CI |
+| `evuality baseline` | Write the baseline |
+| `evuality doctor [--bench]` | Show base branch, resolved tools and versions, config validity, baseline presence. `--bench` times post-edit and each Stop check |
+| `evuality install` | Create `.claude/evuality/config.json` from the template if missing. Merge the hook entries into `.claude/settings.json` |
+
+`install` rules:
+- Parse existing JSON and merge without dropping keys.
+- Skip a hook entry if an identical command is already there.
+- Print a diff and require `--yes` to write.
+- Never touch other files.
+
+## 15. Hook registration (`templates/settings.json`)
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit|Bash",
+        "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR\"/node_modules/evuality/dist/cli.js hook guard", "timeout": 10 }]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR\"/node_modules/evuality/dist/cli.js hook post-edit", "timeout": 60 }]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [{ "type": "command", "command": "node \"$CLAUDE_PROJECT_DIR\"/node_modules/evuality/dist/cli.js hook stop", "timeout": 900 }]
+      }
+    ]
+  }
+}
+```
+
+If `node_modules` is missing, the command fails with a non blocking error, which Claude Code shows as a hook error notice. That's acceptable.
+
+## 16. Phases and acceptance criteria
+
+### Phase 0: Scaffold
+**Build:**
+- Package, strict tsconfig, Vitest for the harness's own tests
+- `exec.ts` (timeout, kills the process group, captures stdout and stderr, returns `{code, stdout, stderr, timedOut, spawnError}`)
+- `config.ts`, `report.ts`, `hookIO.ts`, CLI routing
+- `doctor` without `--bench`
+- `npm run check` (tsc, tests)
+
+**Accept:**
+- Config: defaults apply, unknown keys are rejected, bad JSON gives a clear error.
+- exec: a missing binary returns `spawnError`, a sleep past the timeout returns `timedOut` and the process is gone.
+- report: output caps at `maxFeedbackLines`.
+- hookIO: bad stdin gives exit 0 and a `systemMessage`.
+
+### Phase 1: Guard
+**Build:** `guard.ts`, as in section 9.1.
+
+**Accept (contract tests):**
+- Writes to `.claude/settings.json`, `tsconfig.json` and `.claude/evuality/config.json`: exit 2.
+- A write to `src/a.ts`: exit 0.
+- Bash:
+  - `cat tsconfig.json`: exit 0
+  - `sed -i s/x/y/ tsconfig.json`: exit 2
+  - `echo {} > tsconfig.json`: exit 2
+  - `git commit --no-verify -m x`: exit 2
+  - `npm test`: exit 0
+- Runs in under 100ms.
+
+### Phase 2: Post-edit
+**Build:** `eslint/harnessConfig.ts`, `eslintRules.ts`, `postEdit.ts`.
+
+**Accept (fixtures):**
+- Clean file: exit 0.
+- 500 line file: exit 2 with `max-lines`.
+- Complexity 22 function: exit 2. Complexity 21: exit 0.
+- Cognitive 22: exit 2.
+- `any`: exit 2. `unknown`: exit 0.
+- `// eslint-disable-next-line` above an `any`: still exit 2.
+- `README.md` and paths in `dist/`: exit 0 with no output.
+- Syntax error: exit 2.
+- With ESLint import mocked to throw:
+  - `warn`: exit 0 with a `systemMessage`
+  - `block`: exit 2
+
+### Phase 3: Git, state and Stop (group A)
+**Build:** `git.ts`, `state.ts`, `suppressions.ts`, `protectedDiff.ts`, `typecheck.ts`, `projectLint.ts`, `stop.ts` (group A only).
+
+**Accept (temp git repos with a `main` branch):**
+- Changed file detection includes:
+  - A committed change on a feature branch
+  - An unstaged edit
+  - An untracked file in a new folder
+  - A file with spaces in its name
+  - A renamed file
+- Deleted files are excluded.
+- No git repo: exit 0. No changes: exit 0 without spawning anything (assert with a spy).
+- A type error gives exit 2, three times. The fourth run gives exit 0 with a `systemMessage`. After a fix, the counter resets.
+- Same fingerprint after a pass: no checks run.
+- An added `@ts-ignore`: exit 2. The same line in the baseline commit is not flagged.
+- `.skip(` in a test: exit 2.
+- A changed protected file: exit 0 with a warning.
+- A missing `tsc` under `warn`: exit 0 with a `systemMessage` naming `typecheck`.
+
+### Phase 4: Tests and coverage
+**Build:** `coverage/vitest.ts`, `coverage/jest.ts`, and wiring into Stop group B.
+
+**Accept (one fixture per runner):**
+- A failing test: exit 2 naming the test.
+- A changed file at 50% coverage: exit 2. At 90%: pass.
+- A new source file with no tests: exit 2 (0%).
+- A broken test config: `error` path, not `fail`.
+- A runner timeout: `error`.
+
+### Phase 5: knip, jscpd and baseline
+**Build:** `knip.ts`, `jscpd.ts`, `baseline.ts`, the `baseline` command.
+
+**Accept:**
+- An unused export that existed before baselining: pass.
+- A new unused export: exit 2.
+- A new duplicate block in a changed file: exit 2.
+- An old duplicate between unchanged files: pass.
+- Unparsable tool output: `error`.
+
+### Phase 6: Install, bench and trial
+**Build:** the `install` command, `doctor --bench`, README (setup, config, limitations).
+
+**Accept:**
+- `install` on a repo with existing hooks keeps them and adds ours once. A second run changes nothing.
+- `--bench` prints timings.
+- Then install it on one real TS repo, use it for a week and log every false positive and every miss.
+
+## 17. Known limitations (put these in the README)
+
+- The Bash guard is best effort. A determined agent can still change protected files through scripts. The Stop warning on protected diffs is the backstop, and you should review those diffs.
+- The baseline only freezes knip and jscpd findings. Complexity and LOC apply to every changed file, including old code you touch.
+- Coverage only measures lines executed, not test quality. Mutation testing comes later.
+- Hooks enforce rules, not good design. Plan review and reading diffs still matter.
+
+## 18. Later (do not build in v1)
+
+1. `evuality mutate`: Stryker on changed files, run manually
+2. CI workflow template running `evuality check`
+3. Halstead and CRAP, if the trial shows a need
+4. Python adapters (`ruff`, `mypy`, `complexipy`, `vulture`, `pytest-cov`)
+5. Global install mode
