@@ -47,6 +47,7 @@ const schema = z.strictObject({
       "**/knip.config.*",
       "**/.jscpd.json",
       "**/package.json",
+      "node_modules/**", // the installed harness and tools: editing them would switch the gate off
     ]),
   suppressionAllowlist: z.array(z.strictObject({ file: z.string(), rule: z.string() })).default([]),
   commands: z.strictObject({ typecheck: command, lint: command, test: command }).prefault({}),

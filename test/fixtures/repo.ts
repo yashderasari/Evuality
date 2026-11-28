@@ -1,12 +1,13 @@
 import { spawnSync } from "node:child_process";
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, resolve, sep } from "node:path";
+import { realish } from "../../src/core/paths.js";
 
 // Temp git repos with a `main` branch for Stop / git tests. Git runs with isolated config so the
 // developer's global hooks, signing or default branch can't leak in.
 
-const HARNESS = resolve(".");
+const HARNESS = realish(resolve("."));
 const GIT_ENV = {
   ...process.env,
   GIT_CONFIG_GLOBAL: "/dev/null",
@@ -37,6 +38,13 @@ export type Repo = {
   withKnipJscpd: () => Repo;
 };
 
+/** Fixtures write only to temp paths: throw if a target (after resolving symlinks) is inside the harness checkout. */
+export function guardHarness(target: string): string {
+  const real = realish(resolve(target));
+  if (real === HARNESS || real.startsWith(HARNESS + sep)) throw new Error(`fixture write would land in the harness: ${target} -> ${real}`);
+  return target;
+}
+
 function link(root: string, pkg: string, bin?: [string, string]): void {
   mkdirSync(dirname(join(root, "node_modules", pkg)), { recursive: true });
   symlinkSync(join(HARNESS, "node_modules", pkg), join(root, "node_modules", pkg));
@@ -57,7 +65,7 @@ export function makeRepo(files: Record<string, string> = {}, opts: { init?: bool
     },
     write: (rel, text) => {
       mkdirSync(dirname(join(root, rel)), { recursive: true });
-      writeFileSync(join(root, rel), text);
+      writeFileSync(guardHarness(join(root, rel)), text);
       return repo;
     },
     rm: (rel) => {
@@ -90,11 +98,15 @@ export function makeRepo(files: Record<string, string> = {}, opts: { init?: bool
       return repo;
     },
     fakeBin: (name, script) => {
-      // Remove first: if .bin/<name> is a symlink into the harness (withKnipJscpd, withTsc…), writing through it
-      // would overwrite the harness's own tool. rmSync on a symlink removes the link, never its target.
-      rmSync(join(root, "node_modules/.bin", name), { force: true });
-      repo.write(`node_modules/.bin/${name}`, `#!/bin/sh\n${script}\n`);
-      chmodSync(join(root, "node_modules/.bin", name), 0o755);
+      // The script lives in its own temp dir and .bin/<name> links to it (like npm's .bin links). The old link is
+      // removed, never written through: it may point into the harness (withKnipJscpd, withTsc, …).
+      const real = join(mkdtempSync(join(tmpdir(), "evu-fakebin-")), name);
+      writeFileSync(guardHarness(real), `#!/bin/sh\n${script}\n`);
+      chmodSync(real, 0o755);
+      const bin = join(root, "node_modules/.bin", name);
+      mkdirSync(dirname(bin), { recursive: true });
+      rmSync(bin, { force: true });
+      symlinkSync(real, bin);
       return repo;
     },
   };

@@ -189,7 +189,8 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
     "**/tsconfig*.json",
     "**/vitest.config.*", "**/vite.config.*", "**/jest.config.*",
     "**/knip.json", "**/knip.config.*", "**/.jscpd.json",
-    "**/package.json"
+    "**/package.json",
+    "node_modules/**"
   ],
   "suppressionAllowlist": [],
   "commands": {
@@ -205,6 +206,7 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 ```
 
 - Config globs are protected at any depth (`**/`), so nested workspace configs are covered. `.claude/**` entries are root only.
+- `node_modules/**` is protected: the installed harness and the tools it runs live there, and editing them switches the gate off.
 - `coverageExclude`: globs left out of coverage only (generated code, for example). Every other check still applies to them.
 - `package.json` is protected because Claude can loosen scripts or remove the harness there. When it legitimately needs a new dependency, it asks you.
 - `commands.*`: `null` means auto detect. A string array such as `["npm", "run", "typecheck"]` overrides it.
@@ -235,7 +237,8 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 
 - Directory: `$(git rev-parse --git-dir)/evuality/`
 - Per session file: `stop-<session_id>.json`, containing `{ "failures": number, "lastPassFingerprint": string | null, "lastWarnFingerprint": string | null, "lastWarning": string | null, "sessionHead": string | null }`
-- Writes merge into the stored state, so Stop never drops `sessionHead`. Unsafe session ids are hashed before use as a file name.
+- `integrity`: `{ "<absolute path>": "<sha256>" } | null`, recorded by SessionStart (§9.4).
+- Writes merge into the stored state, so Stop never drops `sessionHead` or `integrity`. Unsafe session ids are hashed before use as a file name.
 - **Fingerprint:** SHA256 over:
   - Base SHA
   - `git diff <base>` output
@@ -253,7 +256,8 @@ Matchers: `Edit|Write|NotebookEdit` and `Bash`.
 
 **Edit, Write, NotebookEdit:**
 - Normalize `tool_input.file_path` (falling back to `tool_input.notebook_path`) relative to the project root.
-- If it matches `protectedPaths`, exit 2 with: `Blocked: <path> is protected by the quality harness. If this change is needed, stop and ask the user.`
+- Check every name the path goes by: as written (relative to the root, and to the root's real path), and with symlinks resolved. A `file:` install makes `node_modules/evuality` a symlink to a folder outside the project, so only the as-written name shows it's protected; a symlink *to* a protected file only shows up resolved.
+- If any of them matches `protectedPaths`, exit 2 with: `Blocked: <path> is protected by the quality harness. If this change is needed, stop and ask the user.`
 
 **Bash (best effort, documented as such):**
 - Always block `--no-verify`, `git push --force` or `-f`, and `git push --force-with-lease`.
@@ -270,6 +274,8 @@ Matchers: `Edit|Write|NotebookEdit` and `Bash`.
   5. A directory that contains a protected path counts as protected (`rm -rf .claude`).
   6. Output redirects are judged by their target: `cat tsconfig.json > /tmp/out` is allowed, `… > tsconfig.json` is blocked.
   7. `evuality baseline` (via `npx`, `node_modules/.bin` or `node …/evuality/dist/cli.js`) is always blocked: only the user re-baselines.
+  8. Running a file isn't writing it: the command word itself (`./node_modules/.bin/vitest run`) and the script given to `node`/`sh`/`bash`/`zsh`/`dash` don't count as mentions. Their arguments still do (`node_modules/.bin/tsc --outFile tsconfig.json` is blocked).
+  9. Paths in commands are checked as written and resolved, like the file tools above.
 - No other checks. Section 9.3 has the backstop.
 
 **Budget:** aim for under 100ms, no external processes. Tests assert that no process is spawned and that the fastest of 5 whole-process runs stays under a 250ms ceiling.
@@ -316,12 +322,14 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
      - Otherwise exit 2 with feedback headed `attempt n/max`.
    - Tool errors: apply `toolErrorPolicy`. Under `block` they count as failures (and toward the retry cap). Under `warn` they go in the `systemMessage` and the pass is saved as a warning (above). The fingerprint includes the resolved commands, so the same code is checked again once a missing tool is installed. `skipped` results only appear in `doctor` and `check` output.
 7. Settings `timeout` for Stop: 900 seconds. Each check also has its own timeout. A timeout counts as `error`.
+8. **Integrity:** if SessionStart recorded hashes (§9.4), Stop rehashes those files and, when any changed or disappeared, adds a warning naming each one. It's attached to every outcome, including the early exits and fingerprint skips: in the `systemMessage` on exit 0, after "Also:" in stderr on exit 2. It never blocks on its own.
 
 ### 9.4 `session-start` (SessionStart)
 
 SessionStart fires on `startup`, `resume`, `clear` and `compact`.
 
 - If the session has no `sessionHead` yet, record `git rev-parse HEAD` in its state file. Never overwrite it, so `resume` and `compact` keep the original start.
+- If the session has no `integrity` record yet, record SHA-256 hashes of the harness's own `dist/**/*.js` and of the real files behind `node_modules/.bin/{tsc,vitest,jest,knip,jscpd}` (those that exist), as `{ "<absolute path>": "<sha256>" }`. Never overwrite it either, so a later `resume` or `compact` can't launder a change.
 - No git repo, or no commits yet: record nothing (the empty-tree base already covers everything).
 - Always exit 0 with no output. Errors follow §5.2 (exit 0 with a `systemMessage`).
 - Why: on the base branch itself, `merge-base HEAD <base>` is `HEAD`, so a commit made during the session would leave the changed set. Stop diffs against the older of the two (§7).
@@ -577,6 +585,11 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - A commit made before a `compact` SessionStart is still checked. `resume` and `compact` never overwrite the recorded `HEAD`.
 - An unchanged repo with a missing `tsc` under `warn` spawns only `git` on the second Stop and repeats the warning. Installing `tsc` reruns the checks.
 - The retry cap message says "still failing after N retries" with N = `maxStopRetries`.
+
+**Phase 5 follow-up** (protect `node_modules`):
+- In a repo where `node_modules/evuality` is a symlink to a folder outside the project, an Edit to `node_modules/evuality/dist/cli.js` exits 2 (relative, absolute and real-path forms). Running `./node_modules/.bin/vitest run` or `node node_modules/evuality/dist/cli.js hook stop` exits 0.
+- Overwriting the file behind `.bin/knip` after session start gives a warning naming it. A file that disappears is named too, and a later SessionStart doesn't re-record. Tampering with the harness's own `dist` is reported alongside a blocking failure.
+- Every test that writes a fake binary writes a temp copy (its own temp dir, linked from `.bin`), and every fixture write refuses a target whose real path is inside the harness checkout.
 
 ### Phase 4: Tests and coverage
 **Build:** `coverage/vitest.ts`, `coverage/jest.ts`, wiring into Stop group B, and the `check` command (§14).

@@ -1,7 +1,7 @@
 import { basename } from "node:path";
 import picomatch from "picomatch";
 import { loadConfigOrDefaults } from "../core/config.js";
-import { toRepoPath } from "../core/paths.js";
+import { repoPathCandidates } from "../core/paths.js";
 import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
 
 // PreToolUse guard (PLAN §9.1). Pure in-process: no external commands; aim < 100ms.
@@ -56,9 +56,14 @@ function protectedMatcher(patterns: string[]): Matcher {
   return (p) => isMatch(p) || bases.some((b) => b.startsWith(fold(p) + "/"));
 }
 
+/** The first name of `p` (as written or resolved, see repoPathCandidates) that is protected, or null. */
+function protectedName(p: string, root: string, isProtected: Matcher): string | null {
+  return repoPathCandidates(p, root).find((rel) => isProtected(rel)) ?? null;
+}
+
 function checkPath(p: string | undefined, root: string, isProtected: Matcher): string | null {
-  const rel = p ? toRepoPath(p, root) : null;
-  return rel !== null && isProtected(rel) ? blockedPath(rel) : null;
+  const rel = p ? protectedName(p, root, isProtected) : null;
+  return rel !== null ? blockedPath(rel) : null;
 }
 
 // ---- bash --------------------------------------------------------------------------------
@@ -184,10 +189,22 @@ const OPAQUE_SPLIT = /[=\s()`$]+/;
 
 function firstProtected(words: string[], root: string, isProtected: Matcher, split = PLAIN_SPLIT): string | null {
   for (const w of words.flatMap((w) => w.split(split))) {
-    const rel = w ? toRepoPath(w, root) : null;
-    if (rel !== null && isProtected(rel)) return rel;
+    const rel = w ? protectedName(w, root, isProtected) : null;
+    if (rel !== null) return rel;
   }
   return null;
+}
+
+const INTERPRETERS = new Set(["node", "sh", "bash", "zsh", "dash"]);
+
+/**
+ * The words that count as mentioning a path: running a file isn't writing it, so the command itself
+ * (`./node_modules/.bin/vitest run`) and the script handed to an interpreter (`node node_modules/x/cli.js`)
+ * are skipped. Their arguments still count.
+ */
+function mentionWords(words: string[]): string[] {
+  const skip = INTERPRETERS.has(basename(words[0] ?? "")) && !(words[1] ?? "").startsWith("-") ? 2 : 1;
+  return words.slice(skip);
 }
 
 export function checkBash(cmd: string, root: string, isProtected: Matcher): string | null {
@@ -199,7 +216,7 @@ export function checkBash(cmd: string, root: string, isProtected: Matcher): stri
   for (const s of segments) {
     const written = firstProtected(s.targets, root, isProtected); // `… > tsconfig.json`
     if (written !== null) return blockedPath(written);
-    const p = firstProtected(s.words, root, isProtected, opaque ? OPAQUE_SPLIT : PLAIN_SPLIT);
+    const p = firstProtected(mentionWords(s.words), root, isProtected, opaque ? OPAQUE_SPLIT : PLAIN_SPLIT);
     if (p !== null && (opaque || !isAllowed(s))) return blockedPath(p);
   }
   return null;

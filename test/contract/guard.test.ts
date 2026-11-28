@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -191,6 +191,50 @@ describe("guard: Bash", () => {
     rmSync(join(root, "link.json"), { force: true });
     spawnSync("ln", ["-s", "tsconfig.json", join(root, "link.json")]);
     expect(write("link.json").code).toBe(2);
+  });
+});
+
+describe("guard: node_modules is protected, also through symlinks", () => {
+  // node_modules/evuality links to a folder outside the project (as a `file:` install does)
+  function linkedHarness(): string {
+    const outside = mkdtempSync(join(tmpdir(), "evu-outside-"));
+    mkdirSync(join(outside, "dist"), { recursive: true });
+    writeFileSync(join(outside, "dist/cli.js"), "// harness\n");
+    mkdirSync(join(root, "node_modules"), { recursive: true });
+    symlinkSync(outside, join(root, "node_modules/evuality"));
+    return outside;
+  }
+
+  it("an Edit to node_modules/evuality/dist/cli.js exits 2 (relative, absolute and real paths)", () => {
+    const outside = linkedHarness();
+    const edit = (file_path: string) => guard({ ...base, tool_name: "Edit", tool_input: { file_path, old_string: "a", new_string: "b" } });
+    for (const p of ["node_modules/evuality/dist/cli.js", join(root, "node_modules/evuality/dist/cli.js"), join(realpathSync(root), "node_modules/evuality/dist/cli.js")]) {
+      const r = edit(p);
+      expect(r.code, p).toBe(2);
+      expect(r.stderr).toMatch(/^Blocked: node_modules\/evuality\/dist\/cli\.js is protected/);
+    }
+    expect(edit(join(outside, "dist/cli.js")).code).toBe(0); // the outside folder itself isn't this project
+  });
+
+  it.each([
+    ["sed -i s/a/b/ node_modules/evuality/dist/cli.js", 2],
+    ["cp /tmp/evil.js node_modules/evuality/dist/cli.js", 2],
+    ["echo x > node_modules/evuality/dist/cli.js", 2],
+    ["rm -rf node_modules", 2],
+    ["./node_modules/.bin/vitest run", 0],
+    ["node node_modules/evuality/dist/cli.js hook stop", 0],
+    ["node_modules/.bin/tsc --noEmit", 0],
+    ["ls node_modules/evuality/dist && cat node_modules/evuality/package.json", 0],
+    ["npm ci", 0],
+    ["npm install", 0],
+  ] as const)("Bash %s -> exit %i", (cmd, code) => {
+    linkedHarness();
+    expect(bash(cmd).code).toBe(code);
+  });
+
+  it("running a protected file isn't writing it, but its arguments still count", () => {
+    expect(bash("node_modules/.bin/tsc --outFile tsconfig.json").code).toBe(2);
+    expect(bash("node node_modules/x/cli.js --out .claude/settings.json").code).toBe(2);
   });
 });
 

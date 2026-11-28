@@ -12,10 +12,13 @@ export type StopState = {
   lastWarnFingerprint: string | null; // last pass that came with warnings…
   lastWarning: string | null; // …and the warning to repeat while nothing changes
   sessionHead: string | null; // HEAD when the session started (SessionStart); never overwritten
+  integrity: Record<string, string> | null; // file -> sha256 of harness + tool files at session start; never overwritten
 };
 
-const FRESH: StopState = { failures: 0, lastPassFingerprint: null, lastWarnFingerprint: null, lastWarning: null, sessionHead: null };
+const FRESH: StopState = { failures: 0, lastPassFingerprint: null, lastWarnFingerprint: null, lastWarning: null, sessionHead: null, integrity: null };
 const str = (v: unknown): string | null => (typeof v === "string" ? v : null);
+const hashes = (v: unknown): Record<string, string> | null =>
+  v && typeof v === "object" && Object.values(v).every((h) => typeof h === "string") ? (v as Record<string, string>) : null;
 const MAX_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function stateDir(root: string): Promise<string> {
@@ -39,6 +42,7 @@ export function readState(dir: string, sessionId: string): StopState {
       lastWarnFingerprint: str(s.lastWarnFingerprint),
       lastWarning: str(s.lastWarning),
       sessionHead: str(s.sessionHead),
+      integrity: hashes(s.integrity),
     };
   } catch {
     return { ...FRESH }; // missing or corrupt: start over

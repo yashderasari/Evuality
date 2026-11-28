@@ -9,9 +9,10 @@ import { BASELINE_PATH, readBaseline } from "../core/baseline.js";
 import { loadConfigOrDefaults, type Config } from "../core/config.js";
 import { changedFiles, NotARepo } from "../core/git.js";
 import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
+import { integrityWarning } from "../core/integrity.js";
 import { formatFindings } from "../core/report.js";
 import { resolveBin, scriptCommand } from "../core/resolve.js";
-import { cleanOldState, fingerprint, readState, stateDir, writeState } from "../core/state.js";
+import { cleanOldState, fingerprint, readState, stateDir, writeState, type StopState } from "../core/state.js";
 
 // Stop (PLAN §9.3): group A, then group B (knip, jscpd, tests and coverage) if A passed.
 
@@ -29,7 +30,12 @@ export async function stop(input: HookInput, root: string): Promise<HookOutcome>
   cleanOldState(dir);
   const session = input.session_id ?? "";
   const state = readState(dir, session);
+  // Tampering with the harness or tools is reported on every outcome, even when no code changed.
+  const tampered = state.integrity ? integrityWarning(state.integrity) : null;
+  return withWarning(await gate(root, config, configError, dir, session, state), tampered);
+}
 
+async function gate(root: string, config: Config, configError: string | null, dir: string, session: string, state: StopState): Promise<HookOutcome> {
   const changes = await changedFiles(root, config, state.sessionHead);
   if (changes === null) return withWarning(PASS, configError);
   const protectedWarning = protectedChanges(changes, config);
