@@ -14,6 +14,7 @@ export function formatFindings(findings: Finding[], opts: ReportOptions): string
   const header = opts.header ?? [
     `Quality gate failed${attempt}. Fix the root cause.`,
     "Do not add suppression comments, skip tests, or edit harness/lint/test configs.",
+    "If fixing this needs a decision from the user, such as code they wrote on purpose, ask them and end your turn without changes.",
     "",
   ];
 

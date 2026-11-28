@@ -51,17 +51,25 @@ async function gate(root: string, config: Config, configError: string | null, di
   if (findings.length === 0) {
     const warning = joinWarnings(warnings);
     // A pass with warnings is remembered separately, so an unchanged repo repeats the warning without rerunning.
-    writeState(dir, session, warning === null ? { failures: 0, lastPassFingerprint: fp } : { failures: 0, lastWarnFingerprint: fp, lastWarning: warning });
+    const passed = warning === null ? { lastPassFingerprint: fp } : { lastWarnFingerprint: fp, lastWarning: warning };
+    writeState(dir, session, { failures: 0, lastFailFingerprint: null, ...passed });
     return withWarning(PASS, warning);
+  }
+
+  // Failing again with nothing changed since the last block: Claude didn't (or couldn't) act on the feedback,
+  // e.g. it asked the user. Yield instead of blocking the same thing again, and start the retry count over.
+  if (fp !== null && fp === state.lastFailFingerprint) {
+    writeState(dir, session, { failures: 0 });
+    return withWarning({ kind: "warn", message: `No changes since the last block. Review manually: ${summary(findings)}` }, joinWarnings(warnings));
   }
 
   const failures = state.failures + 1;
   if (failures > config.maxStopRetries) {
-    writeState(dir, session, { failures: 0 });
+    writeState(dir, session, { failures: 0, lastFailFingerprint: fp });
     const msg = `Quality gate still failing after ${config.maxStopRetries} retries. Review manually: ${summary(findings)}`;
     return withWarning({ kind: "warn", message: msg }, joinWarnings(warnings));
   }
-  writeState(dir, session, { failures });
+  writeState(dir, session, { failures, lastFailFingerprint: fp });
   const report = formatFindings(findings, { maxLines: config.maxFeedbackLines, attempt: { n: failures, max: config.maxStopRetries } });
   return withWarning({ kind: "block", message: report }, joinWarnings(warnings));
 }

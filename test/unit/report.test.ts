@@ -20,6 +20,7 @@ describe("report", () => {
     expect(out.split("\n")).toEqual([
       "Quality gate failed (attempt 2/3). Fix the root cause.",
       "Do not add suppression comments, skip tests, or edit harness/lint/test configs.",
+      "If fixing this needs a decision from the user, such as code they wrote on purpose, ask them and end your turn without changes.",
       "",
       "src/a.ts",
       "  42  complexity           msg 42",
@@ -44,14 +45,14 @@ describe("report", () => {
   it("renders multi-line messages as indented continuation lines, counted against the cap", () => {
     const multi: Finding = { checkId: "lint", rule: "lint", message: "`npm run lint` exited 1:\nline a\nline b\n", key: "k" };
     const out = formatFindings([multi], { maxLines: 40 }).split("\n");
-    expect(out.slice(3)).toEqual(["(project)", "   -  lint                 `npm run lint` exited 1:", "      line a", "      line b"]);
+    expect(out.slice(4)).toEqual(["(project)", "   -  lint                 `npm run lint` exited 1:", "      line a", "      line b"]);
     const long: Finding = { ...multi, message: Array.from({ length: 100 }, (_, i) => `l${i}`).join("\n") };
     expect(formatFindings([long, f("a.ts", 1)], { maxLines: 20 }).split("\n").length).toBeLessThanOrEqual(20);
   });
 
   it("does not truncate when it fits exactly", () => {
-    const out = formatFindings([f("a.ts", 1), f("a.ts", 2)], { maxLines: 6 });
-    expect(out.split("\n")).toHaveLength(6);
+    const out = formatFindings([f("a.ts", 1), f("a.ts", 2)], { maxLines: 7 });
+    expect(out.split("\n")).toHaveLength(7);
     expect(out).not.toContain("more findings");
   });
 });

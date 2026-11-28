@@ -147,6 +147,7 @@ export type CheckResult =
 ```
 Quality gate failed (attempt 2/3). Fix the root cause.
 Do not add suppression comments, skip tests, or edit harness/lint/test configs.
+If fixing this needs a decision from the user, such as code they wrote on purpose, ask them and end your turn without changes.
 
 src/api/user.ts
   42  complexity           Function 'handle' has complexity 27 (max 21)
@@ -157,6 +158,7 @@ src/util/fmt.ts
 …and 7 more findings (run `npx evuality check` to see all)
 ```
 
+- The third header line gives Claude a way out: when the fix needs the user's decision, it asks and ends its turn. Stop then yields on the unchanged repo (§9.3) instead of blocking again.
 - Group by file, sort by line.
 - Cap at `maxFeedbackLines` (default 40) to save context.
 
@@ -236,8 +238,9 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 ## 8. State (`state.ts`)
 
 - Directory: `$(git rev-parse --git-dir)/evuality/`
-- Per session file: `stop-<session_id>.json`, containing `{ "failures": number, "lastPassFingerprint": string | null, "lastWarnFingerprint": string | null, "lastWarning": string | null, "sessionHead": string | null }`
+- Per session file: `stop-<session_id>.json`, containing `{ "failures": number, "lastPassFingerprint": string | null, "lastWarnFingerprint": string | null, "lastWarning": string | null, "lastFailFingerprint": string | null, "sessionHead": string | null }`
 - `integrity`: `{ "<absolute path>": "<sha256>" } | null`, recorded by SessionStart (§9.4).
+- `lastFailFingerprint`: the fingerprint of the last Stop that blocked (or hit the retry cap). Any passing Stop clears it.
 - Writes merge into the stored state, so Stop never drops `sessionHead` or `integrity`. Unsafe session ids are hashed before use as a file name.
 - **Fingerprint:** SHA256 over:
   - Base SHA
@@ -318,7 +321,8 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
 6. **Outcome:**
    - All pass: reset `failures` to 0 and exit 0. With no warnings, save the fingerprint as `lastPassFingerprint`. With warnings (protected files, config error, tool errors under `warn`), save it as `lastWarnFingerprint` with the text as `lastWarning`, and add the `systemMessage`.
    - Failures:
-     - Increment `failures`.
+     - If the fingerprint equals `lastFailFingerprint` (nothing changed since the last block), yield: reset `failures` to 0 and exit 0 with `{"systemMessage": "No changes since the last block. Review manually: <short summary>"}`. Claude either couldn't fix it or asked the user, and blocking the same state again would only loop. It keeps yielding until something changes.
+     - Otherwise increment `failures`, and record the fingerprint as `lastFailFingerprint`.
      - If `failures > maxStopRetries`: reset to 0 and exit 0 with `{"systemMessage": "Quality gate still failing after N retries. Review manually: <short summary>"}`, where N is `maxStopRetries`.
      - Otherwise exit 2 with feedback headed `attempt n/max`.
    - Tool errors: apply `toolErrorPolicy`. Under `block` they count as failures (and toward the retry cap). Under `warn` they go in the `systemMessage` and the pass is saved as a warning (above). The fingerprint includes the resolved commands, so the same code is checked again once a missing tool is installed. `skipped` results only appear in `doctor` and `check` output.
@@ -586,6 +590,7 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - A commit made before a `compact` SessionStart is still checked. `resume` and `compact` never overwrite the recorded `HEAD`.
 - An unchanged repo with a missing `tsc` under `warn` spawns only `git` on the second Stop and repeats the warning. Installing `tsc` reruns the checks.
 - The retry cap message says "still failing after N retries" with N = `maxStopRetries`.
+- A second failing Stop with no change exits 0 with "No changes since the last block. Review manually: …" and resets the retry counter. A failing Stop after a change still exits 2. A passing Stop clears the stored fingerprint.
 
 **Phase 5 follow-up** (protect `node_modules`):
 - In a repo where `node_modules/evuality` is a symlink to a folder outside the project, an Edit to `node_modules/evuality/dist/cli.js` exits 2 (relative, absolute and real-path forms). Running `./node_modules/.bin/vitest run` or `node node_modules/evuality/dist/cli.js hook stop` exits 0.
@@ -621,6 +626,8 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 ### Phase 6: Install, bench and trial
 **Build:** the `install` command, `doctor --bench`, README (setup, config, limitations).
 - `install` runs group A once and warns about existing failures, so the first Stop doesn't surprise anyone.
+- `install` warns if `coverage/` isn't in `.gitignore` (a test runner's own coverage output would otherwise show up as changed files).
+- The README suggests a CLAUDE.md line asking Claude to make file changes with Edit or Write, not Bash, so post-edit and the guard see them.
 
 **Accept:**
 - `install` on a repo with existing hooks keeps them and adds ours once. A second run changes nothing.

@@ -40,17 +40,23 @@ describe("stop (plan Phase 3 acceptance)", { timeout: 60_000 }, () => {
 
   it("type error: exit 2 three times, exit 0 with a systemMessage on the 4th; after a fix the counter resets", async () => {
     const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    // Each attempt changes something (still failing), as a real fix attempt would; unchanged repeats yield instead.
+    const attempt = (n: number) => repo.write("src/b.ts", `${TYPE_ERROR}// attempt ${n}\n`);
     for (const n of [1, 2, 3]) {
+      attempt(n);
       const r = await stop(repo);
       expect(r.code).toBe(2);
       expect(r.stderr).toMatch(new RegExp(`^Quality gate failed \\(attempt ${n}/3\\)\\. Fix the root cause\\.`));
       expect(r.stderr).toMatch(/src\/b\.ts\n\s+1\s+TS2322\s+Type 'string' is not assignable to type 'number'\./);
     }
+    attempt(4);
     const fourth = await stop(repo);
     expect(fourth).toMatchObject({ code: 0, stderr: "" });
     expect(fourth.systemMessage).toMatch(/^Quality gate still failing after 3 retries\. Review manually: typecheck: 1 \(src\/b\.ts\)/);
 
+    attempt(5);
     expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // cap resets the counter too
+    attempt(6);
     expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/);
     repo.write("src/b.ts", "export const b: number = 1;\n");
     expect(await stop(repo)).toMatchObject({ code: 0, stdout: "", stderr: "" });
@@ -159,9 +165,58 @@ describe("stop (plan Phase 3 acceptance)", { timeout: 60_000 }, () => {
     expect(await stop(repo)).toMatchObject({ code: 0, nonGit: [] });
   });
 
+  it("a second failing Stop with no change yields: exit 0 with a warning, retry counter reset", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    const again = await stop(repo);
+    expect(again).toMatchObject({ code: 0, stderr: "" });
+    expect(again.systemMessage).toBe("No changes since the last block. Review manually: typecheck: 1 (src/b.ts)");
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block/); // still unchanged: still yields
+    repo.write("src/b.ts", `${TYPE_ERROR}// a change, still failing\n`);
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // counter was reset by the yield
+  });
+
+  it("a failing Stop after a change still exits 2", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(2);
+    repo.write("src/c.ts", TYPE_ERROR);
+    const r = await stop(repo);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/attempt 2\/3/);
+  });
+
+  it("a passing Stop clears the stored fail fingerprint", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(2);
+    repo.write("src/b.ts", "export const b: number = 1;\n");
+    expect((await stop(repo)).code).toBe(0);
+    repo.write("src/b.ts", TYPE_ERROR); // back to exactly the state that blocked before
+    const r = await stop(repo);
+    expect(r.code).toBe(2); // a fresh failure, not "no changes since the last block"
+    expect(r.stderr).toMatch(/attempt 1\/3/);
+  });
+
+  it("after the retry cap, an unchanged repo yields instead of starting over at attempt 1", async () => {
+    const repo = tsRepo({ ".claude/evuality/config.json": '{"maxStopRetries":1}' }).write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(2);
+    repo.write("src/b.ts", `${TYPE_ERROR}// x\n`);
+    expect((await stop(repo)).systemMessage).toMatch(/still failing after 1 retries/);
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block/);
+  });
+
+  it("the feedback header tells Claude it may ask the user and stop", async () => {
+    const r = await stop(tsRepo().write("src/b.ts", TYPE_ERROR));
+    expect(r.stderr.split("\n").slice(0, 3)).toEqual([
+      "Quality gate failed (attempt 1/3). Fix the root cause.",
+      "Do not add suppression comments, skip tests, or edit harness/lint/test configs.",
+      "If fixing this needs a decision from the user, such as code they wrote on purpose, ask them and end your turn without changes.",
+    ]);
+  });
+
   it("retry cap message names maxStopRetries", async () => {
     const repo = tsRepo({ ".claude/evuality/config.json": '{"maxStopRetries":1}' }).write("src/b.ts", TYPE_ERROR);
     expect((await stop(repo)).code).toBe(2);
+    repo.write("src/b.ts", `${TYPE_ERROR}// changed, still failing\n`);
     expect((await stop(repo)).systemMessage).toMatch(/^Quality gate still failing after 1 retries\./);
   });
 
@@ -178,7 +233,8 @@ describe("session-start: commits made during the session stay checked", { timeou
     const r = await stop(repo);
     expect(r.code).toBe(2);
     expect(r.stderr).toMatch(/src\/d\.ts\n\s+1\s+TS2322/);
-    expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/); // Stop's own state writes keep the recorded HEAD
+    // Stop's own state writes keep the recorded HEAD: the unchanged repeat still sees d.ts (and yields on it)
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block\. Review manually: typecheck: 1 \(src\/d\.ts\)/);
   });
 
   it("without a SessionStart record, the base is HEAD and the committed error is invisible (the gap this closes)", async () => {
