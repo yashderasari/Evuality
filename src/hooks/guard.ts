@@ -197,14 +197,39 @@ function firstProtected(words: string[], root: string, isProtected: Matcher, spl
 
 const INTERPRETERS = new Set(["node", "sh", "bash", "zsh", "dash"]);
 
+/** Flags whose value a tool only reads (its config file). Every other argument still counts as a mention. */
+const READ_ONLY_CONFIG_FLAGS: Record<string, string[]> = {
+  tsc: ["-p", "--project"],
+  eslint: ["-c", "--config"],
+  vitest: ["-c", "--config"],
+  jest: ["-c", "--config"],
+  knip: ["-c", "--config"],
+  jscpd: ["-c", "--config"],
+};
+
+/** Drop the values of a tool's read-only config flags (`-p x`, `--project=x`), wherever the tool sits in the first
+ * three words: `tsc`, `npx tsc`, `pnpm exec tsc`, `node_modules/.bin/tsc`, `node node_modules/typescript/bin/tsc`. */
+function withoutConfigReads(words: string[]): string[] {
+  const at = words.slice(0, 3).findIndex((w) => basename(w) in READ_ONLY_CONFIG_FLAGS);
+  if (at < 0) return words;
+  const flags = READ_ONLY_CONFIG_FLAGS[basename(words[at] ?? "")] ?? [];
+  const out = words.slice(0, at + 1);
+  for (let i = at + 1; i < words.length; i++) {
+    const w = words[i] ?? "";
+    if (flags.includes(w)) i++; // skip its value
+    else if (!flags.some((f) => f.startsWith("--") && w.startsWith(`${f}=`))) out.push(w);
+  }
+  return out;
+}
+
 /**
  * The words that count as mentioning a path: running a file isn't writing it, so the command itself
  * (`./node_modules/.bin/vitest run`) and the script handed to an interpreter (`node node_modules/x/cli.js`)
- * are skipped. Their arguments still count.
+ * are skipped, and so are the config files tools only read (`tsc -p tsconfig.json`). Other arguments still count.
  */
 function mentionWords(words: string[]): string[] {
   const skip = INTERPRETERS.has(basename(words[0] ?? "")) && !(words[1] ?? "").startsWith("-") ? 2 : 1;
-  return words.slice(skip);
+  return withoutConfigReads(words).slice(skip);
 }
 
 export function checkBash(cmd: string, root: string, isProtected: Matcher): string | null {

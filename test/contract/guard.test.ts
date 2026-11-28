@@ -232,6 +232,30 @@ describe("guard: node_modules is protected, also through symlinks", () => {
     expect(bash(cmd).code).toBe(code);
   });
 
+  it.each([
+    ["npx tsc -p tsconfig.json --noEmit", 0],
+    ["tsc --project tsconfig.build.json", 0],
+    ["tsc --project=packages/a/tsconfig.json --noEmit", 0],
+    ["node_modules/.bin/tsc -p tsconfig.json", 0],
+    ["node node_modules/typescript/bin/tsc -p tsconfig.json", 0],
+    ["pnpm exec tsc -p tsconfig.json", 0],
+    ["npx eslint -c eslint.config.js src", 0],
+    ["npx vitest run --config vitest.config.ts", 0],
+    ["npx jest -c jest.config.js", 0],
+    ["npx knip --config knip.json", 0],
+    ["npx jscpd -c .jscpd.json src", 0],
+    ["tsc --outFile tsconfig.json", 2],
+    ["npx tsc -p tsconfig.json --outFile tsconfig.json", 2],
+    ["tsc -p tsconfig.json tsconfig.base.json", 2], // only the flag's value is a read
+    ["npx tsc -c tsconfig.json", 2], // -c isn't tsc's config flag
+    ["npx eslint -p eslint.config.js", 2], // -p isn't eslint's
+    ["npx tsc -p tsconfig.json > tsconfig.json", 2], // redirect targets are still writes
+    ["sed -i x tsconfig.json -p tsconfig.json", 2], // not one of the tools
+    ["npx tsc -p tsconfig.json && sed -i s/a/b/ tsconfig.json", 2], // the read in one segment doesn't excuse a write in the next
+  ] as const)("read-only config flag: %s -> exit %i", (cmd, code) => {
+    expect(bash(cmd).code).toBe(code);
+  });
+
   it("running a protected file isn't writing it, but its arguments still count", () => {
     expect(bash("node_modules/.bin/tsc --outFile tsconfig.json").code).toBe(2);
     expect(bash("node node_modules/x/cli.js --out .claude/settings.json").code).toBe(2);

@@ -20,5 +20,5 @@ Known false positives (blocked, though harmless):
 
 - Any command that contains `$(…)`, backticks or `<(…)` and also mentions a protected path, e.g. `echo "$(date)" && cat tsconfig.json`.
 - A flag value read as a package name: `npm install --registry https://… ` looks like `npm install <pkg>`.
-- Any unlisted command that only reads a protected path, e.g. `diff tsconfig.json other.json`, `cp tsconfig.json /tmp/` or `tsc -p tsconfig.json`.
+- Any unlisted command that only reads a protected path, e.g. `diff tsconfig.json other.json` or `cp tsconfig.json /tmp/`.
 - `rm -rf node_modules` (for example before a reinstall): `node_modules/**` is protected. Bare `npm install` and `npm ci` still pass.

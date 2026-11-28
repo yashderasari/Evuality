@@ -276,6 +276,7 @@ Matchers: `Edit|Write|NotebookEdit` and `Bash`.
   7. `evuality baseline` (via `npx`, `node_modules/.bin` or `node …/evuality/dist/cli.js`) is always blocked: only the user re-baselines.
   8. Running a file isn't writing it: the command word itself (`./node_modules/.bin/vitest run`) and the script given to `node`/`sh`/`bash`/`zsh`/`dash` don't count as mentions. Their arguments still do (`node_modules/.bin/tsc --outFile tsconfig.json` is blocked).
   9. Paths in commands are checked as written and resolved, like the file tools above.
+  10. The value of a tool's read-only config flag is a read, not a write: `tsc -p`/`--project`, and `-c`/`--config` for `eslint`, `vitest`, `jest`, `knip` and `jscpd`, in both `-p x` and `--project=x` forms. The tool may be invoked directly, via `npx`/`pnpm exec`/`yarn`, from `node_modules/.bin`, or as a script given to `node`. Other arguments and redirect targets still count (`tsc --outFile tsconfig.json` is blocked).
 - No other checks. Section 9.3 has the backstop.
 
 **Budget:** aim for under 100ms, no external processes. Tests assert that no process is spawned and that the fastest of 5 whole-process runs stays under a 250ms ceiling.
