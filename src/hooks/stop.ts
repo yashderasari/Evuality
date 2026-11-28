@@ -14,7 +14,7 @@ import { formatFindings } from "../core/report.js";
 import { resolveBin, scriptCommand } from "../core/resolve.js";
 import { cleanOldState, fingerprint, readState, stateDir, writeState, type StopState } from "../core/state.js";
 
-// Stop (PLAN §9.3): group A, then group B (knip, jscpd, tests and coverage) if A passed.
+// Stop (PLAN §9.3): group A and group B (knip, jscpd, tests and coverage), always both, reported together.
 
 export const stopSpec: HookSpec = { name: "stop", requires: ["session_id"], handler: stop };
 

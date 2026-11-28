@@ -176,6 +176,33 @@ describe("stop (plan Phase 3 acceptance)", { timeout: 60_000 }, () => {
     expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // counter was reset by the yield
   });
 
+  it("three Stops in a row on an unchanged failing repo: block, yield, yield", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    const outcomes = [];
+    for (let i = 0; i < 3; i++) {
+      const r = await stop(repo);
+      outcomes.push(r.code === 2 ? "block" : /^No changes since the last block/.test(r.systemMessage) ? "yield" : `other(${r.code})`);
+    }
+    expect(outcomes).toEqual(["block", "yield", "yield"]);
+  });
+
+  it("live-run cause: an unrelated file changed outside Claude between Stops re-blocks at attempt 1/3; rewriting identical content doesn't", async () => {
+    // The live run's turn 2: src/clamp.ts rewritten (a revert of an earlier edit) seconds before the prompt.
+    // The fingerprint covers the whole working tree, so the same old failure blocks again, and the yield had
+    // reset the counter. Turn 6: a file rewritten with identical content changes nothing, so it yields.
+    const repo = tsRepo({ "src/clamp.ts": "export const clamp = (n: number): number => Math.max(0, n);\n" }).write("src/b.ts", TYPE_ERROR);
+    repo.write("src/clamp.ts", "export const clamp = (n: number): number => Math.max(0, Math.min(1, n));\n"); // an outside edit before turn 1
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block/);
+    repo.git("checkout", "--", "src/clamp.ts"); // the outside revert: an unrelated file, same failure
+    const reblock = await stop(repo);
+    expect(reblock.code).toBe(2);
+    expect(reblock.stderr).toMatch(/attempt 1\/3[\s\S]*src\/b\.ts\n\s+1\s+TS2322/);
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block/);
+    repo.write("src/b.ts", TYPE_ERROR); // same bytes, new mtime: not a change
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block/);
+  });
+
   it("a failing Stop after a change still exits 2", async () => {
     const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
     expect((await stop(repo)).code).toBe(2);

@@ -313,15 +313,16 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
    - Harness ESLint on all changed source and test files. This catches files written through Bash.
    - `typecheck`
    - `projectLint` (only if a `lint` script exists or a command is configured)
-4. If group A has failures (or tool errors under `block`), skip group B and report. Tool errors under `warn` don't stop group B.
-5. **Group B** (expensive, run concurrently, each with its own timeout):
+4. **Group B** (expensive, each with its own timeout):
    - `knip`
    - `jscpd`
    - Tests and coverage
+5. Group A and group B **always both run**, concurrently, and all their findings are reported together in one feedback message (still capped at `maxFeedbackLines`). A group A failure doesn't skip group B: otherwise a type error would hide missing coverage until the next attempt, and Claude would need an extra round trip per group.
 6. **Outcome:**
    - All pass: reset `failures` to 0 and exit 0. With no warnings, save the fingerprint as `lastPassFingerprint`. With warnings (protected files, config error, tool errors under `warn`), save it as `lastWarnFingerprint` with the text as `lastWarning`, and add the `systemMessage`.
    - Failures:
-     - If the fingerprint equals `lastFailFingerprint` (nothing changed since the last block), yield: reset `failures` to 0 and exit 0 with `{"systemMessage": "No changes since the last block. Review manually: <short summary>"}`. Claude either couldn't fix it or asked the user, and blocking the same state again would only loop. It keeps yielding until something changes.
+     - If the fingerprint equals `lastFailFingerprint` (nothing changed since the last block), yield: reset `failures` to 0 and exit 0 with `{"systemMessage": "No changes since the last block. Review manually: <short summary>"}`. Claude either couldn't fix it or asked the user, and blocking the same state again would only loop. It keeps yielding until something changes: a yield never clears `lastFailFingerprint`; only a passing Stop or a block on a new fingerprint replaces it.
+     - "Something changes" means the fingerprint changes, and the fingerprint covers the whole working tree (§8). So an edit to *any* file, including an unrelated one or a revert made outside Claude, blocks again at `attempt 1/3` (the yield reset the counter). Rewriting a file with identical bytes changes nothing. This is what the live run showed as block, yield, block: each re-block followed an outside edit between turns.
      - Otherwise increment `failures`, and record the fingerprint as `lastFailFingerprint`.
      - If `failures > maxStopRetries`: reset to 0 and exit 0 with `{"systemMessage": "Quality gate still failing after N retries. Review manually: <short summary>"}`, where N is `maxStopRetries`.
      - Otherwise exit 2 with feedback headed `attempt n/max`.
@@ -591,6 +592,8 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - An unchanged repo with a missing `tsc` under `warn` spawns only `git` on the second Stop and repeats the warning. Installing `tsc` reruns the checks.
 - The retry cap message says "still failing after N retries" with N = `maxStopRetries`.
 - A second failing Stop with no change exits 0 with "No changes since the last block. Review manually: …" and resets the retry counter. A failing Stop after a change still exits 2. A passing Stop clears the stored fingerprint.
+- Three Stops in a row on an unchanged failing repo give block, yield, yield. An unrelated file changed between Stops (the live-run cause) blocks again at `attempt 1/3`; rewriting a file with identical content still yields.
+- With a type error in one file and a new untested file, a single Stop reports both the type error and the 0% coverage.
 
 **Phase 5 follow-up** (protect `node_modules`):
 - In a repo where `node_modules/evuality` is a symlink to a folder outside the project, an Edit to `node_modules/evuality/dist/cli.js` exits 2 (relative, absolute and real-path forms). Running `./node_modules/.bin/vitest run` or `node node_modules/evuality/dist/cli.js hook stop` exits 0.

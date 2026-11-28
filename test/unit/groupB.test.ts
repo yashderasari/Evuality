@@ -31,18 +31,25 @@ async function runCheck(repo: Repo, args: string[] = []) {
 }
 
 describe("Stop group B: tests and coverage", { timeout: 120_000 }, () => {
-  it("group B runs only after group A passes", async () => {
+  it("a type error in one file and a new untested file: a single Stop reports both", async () => {
     const repo = vitestRepo();
-    repo.write("src/grade.ts", gradeSource(true).replace('return "none";', "return 42;")); // type error
-    repo.write("src/grade.test.ts", gradeTest(true, [9]));
-    const failingA = await stop(repo);
-    expect(failingA.code).toBe(2);
-    expect(failingA.stderr).toMatch(/TS2322/);
-    expect(failingA.ran).not.toContain("vitest"); // group B skipped
-    repo.write("src/grade.ts", gradeSource(true));
-    const b = await stop(repo);
-    expect(b.ran).toContain("vitest");
-    expect(b.stderr).toMatch(/src\/grade\.ts\n\s+-\s+coverage\s+5\d(\.\d+)?% lines covered \(min 85\)/);
+    repo.write("src/broken.ts", "export const broken: number = 'x';\n"); // group A: type error
+    repo.write("src/fresh.ts", "export const twice = (n: number): number => n * 2;\n"); // group B: 0% coverage
+    const r = await stop(repo);
+    expect(r.code).toBe(2);
+    expect(r.ran).toEqual(expect.arrayContaining(["tsc", "vitest"])); // both groups ran
+    expect(r.stderr).toMatch(/src\/broken\.ts\n(\s+-\s+coverage[^\n]*\n)?\s+1\s+TS2322/); // its own 0% coverage line may come first
+    expect(r.stderr).toMatch(/src\/fresh\.ts\n\s+-\s+coverage\s+0% lines covered \(min 85\)/);
+  });
+
+  it("the combined report is still capped by maxFeedbackLines", async () => {
+    const repo = vitestRepo({ ".claude/evuality/config.json": JSON.stringify({ maxFeedbackLines: 10, checks: { knip: false, jscpd: false } }) });
+    for (let i = 0; i < 8; i++) repo.write(`src/t${i}.ts`, `export const t${i}: number = 'x';\n`);
+    for (let i = 0; i < 8; i++) repo.write(`src/u${i}.ts`, `export const u${i} = ${i};\n`);
+    const r = await stop(repo);
+    const lines = r.stderr.trimEnd().split("\n");
+    expect(lines.length).toBeLessThanOrEqual(10 + 3); // + the "Also:" protected-file warning (config.json is ignored here, so none)
+    expect(r.stderr).toMatch(/…and \d+ more findings/);
   });
 
   it("a new source file without tests blocks Stop at 0%; adding a test that covers it passes", async () => {
@@ -99,9 +106,10 @@ describe("evuality check", { timeout: 120_000 }, () => {
     expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
   });
 
-  it("group A failure: group B listed as skipped", async () => {
+  it("a group A failure doesn't skip group B: both are run and listed", async () => {
     const r = await runCheck(vitestRepo().write("src/b.ts", "export const b: number = 'x';\n"));
-    expect(r.out).toMatch(/FAIL {5}typecheck \(1\)\n[\s\S]*\n {2}skipped {2}tests: group A failed/);
+    expect(r.out).toMatch(/FAIL {5}typecheck \(1\)\n[\s\S]*\n {2}FAIL {5}tests \(1\)/); // src/b.ts is also uncovered
+    expect(r.out).not.toMatch(/group A failed/);
   });
 
   it("--all checks unchanged files too; --files checks only the named ones", async () => {
@@ -111,7 +119,7 @@ describe("evuality check", { timeout: 120_000 }, () => {
     expect(changed.out).not.toMatch(/src\/old\.ts/);
     const all = await runCheck(repo, ["--all"]);
     expect(all.out).toMatch(/^evuality check: 2 source and 0 test files \(--all\)/);
-    expect(all.out).toMatch(/src\/old\.ts\n\s+1\s+no-explicit-any/);
+    expect(all.out).toMatch(/src\/old\.ts\n(\s+-\s+coverage[^\n]*\n)?\s+1\s+no-explicit-any/);
     const one = await runCheck(repo, ["--files", "src/old.ts"]);
     expect(one.out).toMatch(/^evuality check: 1 source and 0 test files \(--files\)/);
     expect(one.out).not.toMatch(/src\/new\.ts/);

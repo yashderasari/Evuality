@@ -10,7 +10,7 @@ import { scanSuppressions } from "./suppressions.js";
 import { typecheck } from "./typecheck.js";
 import type { CheckResult, Finding } from "./types.js";
 
-// The checks shared by Stop and `evuality check` (PLAN §9.3 steps 3–5).
+// The checks shared by Stop and `evuality check` (PLAN §9.3 steps 3–4).
 
 export type NamedResult = { name: string; result: CheckResult };
 
@@ -48,19 +48,14 @@ export async function runGroupB(root: string, changes: Changes, config: Config, 
   ]);
 }
 
-/** A group passes when nothing failed and no tool error blocks (tool errors only block under `block`). */
-export function groupPassed(results: NamedResult[], config: Config): boolean {
-  return results.every((r) => r.result.status !== "fail" && !(r.result.status === "error" && config.toolErrorPolicy === "block"));
-}
-
-const GROUP_B = ["knip", "jscpd", "tests"];
-
-/** Group A, then group B only if group A passed. The baseline is read once; an unreadable one counts as empty. */
+/**
+ * Group A and group B, always both and concurrently, so one Stop reports every finding at once (a type error
+ * no longer hides missing coverage until the next attempt). The baseline is read once; an unreadable one counts as empty.
+ */
 export async function runChecks(root: string, changes: Changes, config: Config): Promise<NamedResult[]> {
   const { baseline } = readBaseline(root);
-  const a = await runGroupA(root, changes, config, baseline);
-  if (!groupPassed(a, config)) return [...a, ...GROUP_B.map((n) => skipped(n, "group A failed"))];
-  return [...a, ...(await runGroupB(root, changes, config, baseline))];
+  const [a, b] = await Promise.all([runGroupA(root, changes, config, baseline), runGroupB(root, changes, config, baseline)]);
+  return [...a, ...b];
 }
 
 /** Findings that block (tool errors become findings under `block`) and tool errors that only warn. */
