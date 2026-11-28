@@ -152,7 +152,7 @@ describe("resolve", () => {
 describe("state", () => {
   it("round-trips atomically, survives corruption, hashes unsafe session ids", () => {
     const dir = mkdtempSync(join(tmpdir(), "evu-state-"));
-    const fresh = { failures: 0, lastPassFingerprint: null, lastWarnFingerprint: null, lastWarning: null, lastFailFingerprint: null, sessionHead: null, integrity: null };
+    const fresh = { failures: 0, lastPassFingerprint: null, lastWarnFingerprint: null, lastWarning: null, lastFailFingerprint: null, lastFailFindings: null, sessionHead: null, integrity: null };
     expect(readState(dir, "s")).toEqual(fresh);
     writeState(dir, "s", { failures: 2, lastPassFingerprint: "abc" });
     expect(readState(dir, "s")).toEqual({ ...fresh, failures: 2, lastPassFingerprint: "abc" });

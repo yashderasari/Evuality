@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { detectRunner } from "../checks/coverage/tests.js";
 import { protectedChanges } from "../checks/protectedDiff.js";
@@ -12,7 +12,7 @@ import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "..
 import { integrityWarning } from "../core/integrity.js";
 import { formatFindings } from "../core/report.js";
 import { resolveBin, scriptCommand } from "../core/resolve.js";
-import { cleanOldState, fingerprint, readState, stateDir, writeState, type StopState } from "../core/state.js";
+import { cleanOldState, fingerprint, guardRan, readState, restoreWrites, stateDir, takeWrites, writeState, type StopState } from "../core/state.js";
 
 // Stop (PLAN §9.3): group A and group B (knip, jscpd, tests and coverage), always both, reported together.
 
@@ -32,18 +32,34 @@ export async function stop(input: HookInput, root: string): Promise<HookOutcome>
   const state = readState(dir, session);
   // Tampering with the harness or tools is reported on every outcome, even when no code changed.
   const tampered = state.integrity ? integrityWarning(state.integrity) : null;
-  return withWarning(await gate(root, config, configError, dir, session, state), tampered);
+  // Whether Claude may have changed a file since the last Stop (§9.3); every Stop that decides starts it over.
+  const taken = takeWrites(dir, session);
+  try {
+    return withWarning(await gate(root, config, configError, dir, session, state, taken !== null), tampered);
+  } catch (e) {
+    if (taken !== null) restoreWrites(dir, session);
+    throw e;
+  } finally {
+    if (taken !== null) rmSync(taken, { force: true });
+  }
 }
 
-async function gate(root: string, config: Config, configError: string | null, dir: string, session: string, state: StopState): Promise<HookOutcome> {
+const CLEARED = { failures: 0, lastFailFingerprint: null, lastFailFindings: null };
+
+async function gate(root: string, config: Config, configError: string | null, dir: string, session: string, state: StopState, attempted: boolean): Promise<HookOutcome> {
+  // Every pass forgets the last failure, including the shortcuts below, so the same failure later blocks at attempt 1.
+  const pass = (outcome: HookOutcome): HookOutcome => {
+    if (state.failures > 0 || state.lastFailFingerprint !== null || state.lastFailFindings !== null) writeState(dir, session, CLEARED);
+    return outcome;
+  };
   const changes = await changedFiles(root, config, state.sessionHead);
-  if (changes === null) return withWarning(PASS, configError);
+  if (changes === null) return pass(withWarning(PASS, configError));
   const protectedWarning = protectedChanges(changes, config);
-  if (changes.sourceFiles.length + changes.testFiles.length === 0 && protectedWarning === null) return withWarning(PASS, configError);
+  if (changes.sourceFiles.length + changes.testFiles.length === 0 && protectedWarning === null) return pass(withWarning(PASS, configError));
 
   const fp = await fingerprint(root, changes, config, toolsFingerprint(root, config));
-  if (fp !== null && fp === state.lastPassFingerprint) return withWarning(PASS, configError);
-  if (fp !== null && fp === state.lastWarnFingerprint && state.lastWarning) return { kind: "warn", message: state.lastWarning };
+  if (fp !== null && fp === state.lastPassFingerprint) return pass(withWarning(PASS, configError));
+  if (fp !== null && fp === state.lastWarnFingerprint && state.lastWarning) return pass({ kind: "warn", message: state.lastWarning });
 
   const { findings, warnings: toolWarnings } = tally(await runChecks(root, changes, config), config);
   const warnings = [...toolWarnings, readBaseline(root).error, protectedWarning, configError].filter((w): w is string => w !== null);
@@ -52,24 +68,33 @@ async function gate(root: string, config: Config, configError: string | null, di
     const warning = joinWarnings(warnings);
     // A pass with warnings is remembered separately, so an unchanged repo repeats the warning without rerunning.
     const passed = warning === null ? { lastPassFingerprint: fp } : { lastWarnFingerprint: fp, lastWarning: warning };
-    writeState(dir, session, { failures: 0, lastFailFingerprint: null, ...passed });
+    writeState(dir, session, { ...CLEARED, ...passed });
     return withWarning(PASS, warning);
   }
 
-  // Failing again with nothing changed since the last block: Claude didn't (or couldn't) act on the feedback,
-  // e.g. it asked the user. Yield instead of blocking the same thing again, and start the retry count over.
-  if (fp !== null && fp === state.lastFailFingerprint) {
-    writeState(dir, session, { failures: 0 });
-    return withWarning({ kind: "warn", message: `No changes since the last block. Review manually: ${summary(findings)}` }, joinWarnings(warnings));
+  // Failing again without Claude acting on the feedback (e.g. it asked the user): yield instead of blocking the
+  // same thing again, and start the retry count over. Two ways to tell (§9.3):
+  //  - nothing changed at all since the last block (the fingerprint is the same), or
+  //  - the same findings, and the guard saw no tool call from Claude that could change a file. Files changed
+  //    outside Claude (the user's own edits) then don't re-arm the block. Needs the guard to be running.
+  const identities = findingIdentities(findings);
+  const unchanged = fp !== null && fp === state.lastFailFingerprint;
+  const untouched = state.lastFailFindings !== null && !attempted && sameList(identities, state.lastFailFindings) && guardRan(dir, session);
+  if (unchanged || untouched) {
+    // Remember the tree we yielded on, so Claude later editing it back to the blocked state still counts as a change.
+    writeState(dir, session, { failures: 0, ...(fp === null ? {} : { lastFailFingerprint: fp }) });
+    const lead = unchanged ? "No changes since the last block." : "No fix attempted since the last block.";
+    return withWarning({ kind: "warn", message: `${lead} Review manually: ${summary(findings)}` }, joinWarnings(warnings));
   }
 
+  const blocked = { lastFailFingerprint: fp, lastFailFindings: identities };
   const failures = state.failures + 1;
   if (failures > config.maxStopRetries) {
-    writeState(dir, session, { failures: 0, lastFailFingerprint: fp });
+    writeState(dir, session, { failures: 0, ...blocked });
     const msg = `Quality gate still failing after ${config.maxStopRetries} retries. Review manually: ${summary(findings)}`;
     return withWarning({ kind: "warn", message: msg }, joinWarnings(warnings));
   }
-  writeState(dir, session, { failures, lastFailFingerprint: fp });
+  writeState(dir, session, { failures, ...blocked });
   const report = formatFindings(findings, { maxLines: config.maxFeedbackLines, attempt: { n: failures, max: config.maxStopRetries } });
   return withWarning({ kind: "block", message: report }, joinWarnings(warnings));
 }
@@ -92,5 +117,15 @@ function summary(findings: Finding[]): string {
   const fileList = files.length > 0 ? ` (${files.slice(0, 5).join(", ")}${files.length > 5 ? ", …" : ""})` : "";
   return [...counts].map(([k, n]) => `${k}: ${n}`).join(", ") + fileList;
 }
+
+/**
+ * What a finding is, without its position: a fix attempt that moves code around keeps the same identity. jscpd's
+ * message names the other copy's line, so it uses its stable key (both files + fragment hash) instead.
+ */
+export function findingIdentities(findings: Finding[]): string[] {
+  return findings.map((f) => (f.checkId === "jscpd" ? f.key : [f.checkId, f.rule, f.file ?? "", f.message].join("\0"))).sort();
+}
+
+const sameList = (a: string[], b: string[]) => a.length === b.length && a.every((x, i) => x === b[i]);
 
 const joinWarnings = (ws: string[]) => (ws.length > 0 ? ws.join("\n") : null);

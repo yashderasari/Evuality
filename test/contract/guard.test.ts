@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { beforeEach, describe, expect, it } from "vitest";
@@ -272,6 +272,21 @@ describe("guard: budget", () => {
       expect(bash("sed -i x tsconfig.json && npm test | grep ok").code).toBe(2);
       return performance.now() - t;
     });
+    expect(Math.min(...times)).toBeLessThan(250);
+  });
+
+  it("an allowed edit in a git repo with session state (records its markers) also finishes under 250ms", () => {
+    expect(spawnSync("git", ["init", "-q"], { cwd: root }).status).toBe(0);
+    const dir = join(root, ".git/evuality");
+    mkdirSync(dir);
+    const findings = Array.from({ length: 200 }, (_, i) => `typecheck\0TS2322\0src/f${i}.ts\0Type 'string' is not assignable to type 'number'.`);
+    writeFileSync(join(dir, "stop-s.json"), JSON.stringify({ failures: 1, lastFailFingerprint: "f".repeat(64), lastFailFindings: findings }));
+    const times = Array.from({ length: 5 }, () => {
+      const t = performance.now();
+      expect(write("src/a.ts")).toEqual({ code: 0, stdout: "", stderr: "" });
+      return performance.now() - t;
+    });
+    expect(existsSync(join(dir, "stop-s.guard")) && existsSync(join(dir, "stop-s.writes"))).toBe(true);
     expect(Math.min(...times)).toBeLessThan(250);
   });
 });

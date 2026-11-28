@@ -42,3 +42,44 @@ describe("guard (in-process)", () => {
     expect(spies.filter((s) => s.fn.mock.calls.length > 0).map((s) => s.name)).toEqual([]);
   });
 });
+
+describe("bashOnlyReads (yield rule: does a command count as a fix attempt?)", async () => {
+  const { bashOnlyReads } = await import("../../src/hooks/guard.js");
+  it.each([
+    "cat src/a.ts",
+    "grep -rn foo src && git status --short",
+    "git diff HEAD; git log --oneline -5",
+    "ls -la | wc -l",
+    "cd src && pwd",
+    "echo hello",
+  ])("only reads: %s", (cmd) => expect(bashOnlyReads(cmd)).toBe(true));
+  it.each([
+    "sed -i s/a/b/ src/a.ts",
+    "echo x > src/a.ts",
+    "cat a >> b",
+    "npx vitest run",
+    "node -e \"require('fs').writeFileSync('a','b')\"",
+    "cat $(touch x)",
+    "git checkout -- src/a.ts",
+    "git diff --output=patch.txt",
+    "bash -c 'rm -f src/a.ts'",
+    "FOO=1 cat a",
+  ])("may write: %s", (cmd) => expect(bashOnlyReads(cmd)).toBe(false));
+});
+
+describe("gitDirSync (finding the state dir without spawning git)", async () => {
+  const { gitDirSync } = await import("../../src/core/state.js");
+  const { mkdirSync } = await import("node:fs");
+  it("finds .git from a subdirectory, follows a gitdir: file, and returns null outside a repo", () => {
+    const top = mkdtempSync(join(tmpdir(), "gitdir-"));
+    mkdirSync(join(top, "repo/.git"), { recursive: true });
+    mkdirSync(join(top, "repo/src/deep"), { recursive: true });
+    expect(gitDirSync(join(top, "repo/src/deep"))).toBe(join(top, "repo/.git"));
+    mkdirSync(join(top, "wt"), { recursive: true });
+    writeFileSync(join(top, "wt/.git"), "gitdir: ../repo/.git/worktrees/wt\n");
+    expect(gitDirSync(join(top, "wt"))).toBe(join(top, "repo/.git/worktrees/wt"));
+    const outside = mkdtempSync(join(tmpdir(), "nogit-"));
+    const found = gitDirSync(outside);
+    expect(found === null || !found.startsWith(outside)).toBe(true);
+  });
+});

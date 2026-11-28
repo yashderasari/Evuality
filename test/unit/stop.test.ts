@@ -8,8 +8,17 @@ vi.mock("../../src/core/exec.js", async (importOriginal) => {
   return { ...real, exec: vi.fn(real.exec) };
 });
 const { exec } = await import("../../src/core/exec.js");
+const { exec: real } = await vi.importActual<typeof import("../../src/core/exec.js")>("../../src/core/exec.js");
 const { stopSpec } = await import("../../src/hooks/stop.js");
 const { sessionStartSpec } = await import("../../src/hooks/sessionStart.js");
+const { guardSpec } = await import("../../src/hooks/guard.js");
+
+/** A tool call as Claude would make it: the guard runs first and records whether it may change files. */
+async function tool(repo: Repo, tool_name: string, tool_input: Record<string, string>, session = "s1") {
+  const io: HookIO = { stdout: () => {}, stderr: () => {}, env: { CLAUDE_PROJECT_DIR: repo.root } };
+  const input = JSON.stringify({ session_id: session, cwd: repo.root, hook_event_name: "PreToolUse", tool_name, tool_input });
+  return runHook(guardSpec, input, io);
+}
 
 async function sessionStart(repo: Repo, source: "startup" | "resume" | "clear" | "compact", session = "s1") {
   const out = { stdout: "", stderr: "" };
@@ -338,5 +347,211 @@ describe("lastWarnFingerprint: an unchanged repo repeats the saved warning witho
     expect(second).toMatchObject({ code: 0, nonGit: [], systemMessage: first.systemMessage });
     repo.write("src/b.ts", "export const b = 1;\n");
     expect((await stop(repo)).nonGit).toContain("tsc");
+  });
+});
+
+// §9.3 yield rule with the guard running: what re-arms the block is Claude trying something, not any file changing.
+describe("stop yield rule with the guard (no fix attempted vs a fix attempt)", { timeout: 60_000 }, () => {
+  const yields = (r: { code: number; systemMessage: string }) => r.code === 0 && /^No (fix attempted|changes) since the last block/.test(r.systemMessage);
+
+  it("an unrelated outside edit after a block yields when Claude made no writes", async () => {
+    const repo = tsRepo({ "src/clamp.ts": "export const clamp = (n: number): number => Math.max(0, n);\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "cat src/b.ts && git status --short" }); // Claude looks around, then asks
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    repo.write("src/clamp.ts", "export const clamp = (n: number): number => Math.max(0, Math.min(1, n));\n"); // the user's own edit
+    const r = await stop(repo);
+    expect(yields(r)).toBe(true);
+    expect(r.systemMessage).toBe("No fix attempted since the last block. Review manually: typecheck: 1 (src/b.ts)");
+    repo.git("checkout", "--", "src/clamp.ts"); // another outside change, still no attempt: still yields
+    expect(yields(await stop(repo))).toBe(true);
+  });
+
+  it("Claude edits the failing file and the same error comes back: counts a retry", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    await tool(repo, "Edit", { file_path: `${repo.root}/src/b.ts` });
+    repo.write("src/b.ts", `${TYPE_ERROR}// tried something\n`);
+    expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/);
+  });
+
+  it("an attempt in another file (a fix can live elsewhere) also counts a retry", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(2);
+    await tool(repo, "Write", { file_path: `${repo.root}/src/helper.ts` });
+    repo.write("src/helper.ts", "export const h = 1;\n");
+    expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/);
+  });
+
+  it("a Bash command that can write counts as an attempt; one that only reads doesn't", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).code).toBe(2);
+    await tool(repo, "Bash", { command: "sed -i s/x/y/ src/c.ts" });
+    repo.write("src/c.ts", "export const c = 2;\n");
+    expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/);
+    await tool(repo, "Bash", { command: "grep -n b src/b.ts; git diff" });
+    repo.write("src/c.ts", "export const c = 3;\n"); // changed outside Claude
+    expect(yields(await stop(repo))).toBe(true);
+  });
+
+  it("a new finding blocks even with no attempt", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).code).toBe(2);
+    repo.write("src/c.ts", TYPE_ERROR); // the user adds a second problem
+    const r = await stop(repo);
+    expect(r.code).toBe(2);
+    expect(r.stderr).toMatch(/attempt 2\/3[\s\S]*src\/c\.ts/);
+  });
+
+  it("the same finding at a new line is the same finding: no attempt, yields", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).code).toBe(2);
+    repo.write("src/b.ts", `// a comment the user added\n${TYPE_ERROR}`); // TS2322 moves to line 2
+    expect(yields(await stop(repo))).toBe(true);
+  });
+
+  it("findings with no file (a failing lint script) follow the same rule", async () => {
+    const pkg = JSON.stringify({ name: "fixture", scripts: { lint: "node -e \"process.exit(1)\"" } });
+    const repo = tsRepo({ "package.json": pkg }).write("src/b.ts", "export const b = 1;\n");
+    await tool(repo, "Bash", { command: "cat package.json" });
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3[\s\S]*lint/);
+    repo.write("src/b.ts", "export const b = 2;\n"); // outside edit, lint still fails the same way
+    expect(yields(await stop(repo))).toBe(true);
+    await tool(repo, "Edit", { file_path: `${repo.root}/src/b.ts` });
+    repo.write("src/b.ts", "export const b = 3;\n");
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // an attempt: blocks again (the yield reset the count)
+  });
+
+  it("a passing Stop clears the stored findings", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).code).toBe(2);
+    repo.write("src/b.ts", "export const b: number = 1;\n");
+    expect((await stop(repo)).code).toBe(0);
+    repo.write("src/b.ts", TYPE_ERROR); // the same failure again, from outside
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+  });
+
+  it("writes in another session don't count for this one", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).code).toBe(2);
+    await tool(repo, "Edit", { file_path: `${repo.root}/src/c.ts` }, "other-session");
+    repo.write("src/c.ts", "export const c = 2;\n");
+    expect(yields(await stop(repo))).toBe(true);
+  });
+
+  it("a blocked tool call isn't an attempt", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).code).toBe(2);
+    expect(await tool(repo, "Edit", { file_path: `${repo.root}/tsconfig.json` })).toBe(2); // the guard blocks it
+    repo.write("src/c.ts", "export const c = 2;\n");
+    expect(yields(await stop(repo))).toBe(true);
+  });
+});
+
+// Review fixes for the yield rule: what must still block, and jscpd identity.
+describe("stop yield rule: passes reset, per-session guard, yielded tree", { timeout: 60_000 }, () => {
+  it("a clean tree after a block clears the failure: the same error reintroduced later blocks at attempt 1", async () => {
+    const repo = tsRepo().write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    repo.rm("src/b.ts");
+    expect(await stop(repo)).toMatchObject({ code: 0, stdout: "" }); // clean tree: the early pass
+    repo.write("src/b.ts", `// moved\n${TYPE_ERROR}`); // same finding, new line, no attempt recorded
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+  });
+
+  it("a remembered pass clears the failure too", async () => {
+    const repo = tsRepo().write("src/b.ts", "export const b: number = 1;\n");
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).code).toBe(0); // pass at A
+    repo.write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // block at B
+    repo.write("src/b.ts", "export const b: number = 1;\n");
+    expect((await stop(repo)).nonGit).toEqual([]); // back to A: remembered pass, nothing rerun
+    repo.write("src/b.ts", TYPE_ERROR);
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+  });
+
+  it("the guard running in one session doesn't make another, unguarded session yield on a changed tree", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" }, "guarded");
+    expect((await stop(repo, "plain")).stderr).toMatch(/attempt 1\/3/);
+    repo.write("src/c.ts", "export const c = 2;\n");
+    expect((await stop(repo, "plain")).stderr).toMatch(/attempt 2\/3/); // fingerprint rule alone
+  });
+
+  it("A -> outside edit to B (yield) -> Claude edits back to A: blocks", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/); // A
+    repo.write("src/c.ts", "export const c = 2;\n"); // B, from outside
+    expect((await stop(repo)).systemMessage).toMatch(/^No fix attempted since the last block/);
+    await tool(repo, "Edit", { file_path: `${repo.root}/src/c.ts` });
+    repo.write("src/c.ts", "export const c = 1;\n"); // back to A, by Claude
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    expect((await stop(repo)).systemMessage).toMatch(/^No changes since the last block/); // then nothing changes
+  });
+
+  it("jscpd: moving the other copy keeps the finding's identity", async () => {
+    const { parseJscpd } = await import("../../src/checks/jscpd.js");
+    const { findingIdentities } = await import("../../src/hooks/stop.js");
+    const report = (otherStart: number) => ({
+      duplicates: [{ lines: 8, tokens: 60, fragment: "const x = 1;\nconst y = 2;", firstFile: { name: "/r/src/a.ts", start: 3 }, secondFile: { name: "/r/src/b.ts", start: otherStart } }],
+    });
+    const at = (n: number) => parseJscpd(report(n), "/r", new Set(["src/a.ts"]), () => false);
+    expect(at(10)[0]?.message).not.toBe(at(11)[0]?.message);
+    expect(findingIdentities(at(11))).toEqual(findingIdentities(at(10)));
+  });
+});
+
+// A guard write that lands while Stop is running its checks must survive for the next Stop (§8 `.writes`).
+describe("stop: write marker vs a running Stop", { timeout: 60_000 }, () => {
+  it("an edit recorded during Stop's checks is seen by the next Stop", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    repo.write("src/c.ts", "export const c = 2;\n"); // outside edit
+    let paused = false;
+    vi.mocked(exec).mockImplementation(async (cmd, ...rest) => {
+      if (!paused && cmd.endsWith("tsc")) {
+        paused = true; // mid-check: Claude's next Edit passes the guard
+        expect(await tool(repo, "Edit", { file_path: `${repo.root}/src/c.ts` })).toBe(0);
+      }
+      return real(cmd, ...rest);
+    });
+    try {
+      expect((await stop(repo)).systemMessage).toMatch(/^No fix attempted since the last block/); // no attempt before it began
+    } finally {
+      vi.mocked(exec).mockImplementation(real);
+    }
+    expect(paused).toBe(true);
+    repo.write("src/c.ts", "export const c = 3;\n"); // the edit lands
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+  });
+
+  it("if Stop throws before deciding, the attempt it took is put back", async () => {
+    const repo = tsRepo({ "src/c.ts": "export const c = 1;\n" }).write("src/b.ts", TYPE_ERROR);
+    await tool(repo, "Bash", { command: "ls" });
+    expect((await stop(repo)).stderr).toMatch(/attempt 1\/3/);
+    await tool(repo, "Edit", { file_path: `${repo.root}/src/c.ts` });
+    repo.write("src/c.ts", "export const c = 2;\n");
+    let thrown = false;
+    vi.mocked(exec).mockImplementation(async (cmd, args, ...rest) => {
+      if (!thrown && args.includes("--others")) {
+        thrown = true; // git ls-files in changedFiles: nothing catches this, so Stop itself throws
+        throw new Error("boom");
+      }
+      return real(cmd, args, ...rest);
+    });
+    try {
+      expect((await stop(repo)).systemMessage).toMatch(/boom/); // harness error: exit 0, reported
+    } finally {
+      vi.mocked(exec).mockImplementation(real);
+    }
+    expect((await stop(repo)).stderr).toMatch(/attempt 2\/3/); // the Edit still counts
   });
 });

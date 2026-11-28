@@ -3,6 +3,7 @@ import picomatch from "picomatch";
 import { loadConfigOrDefaults } from "../core/config.js";
 import { repoPathCandidates } from "../core/paths.js";
 import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
+import { noteToolUse } from "../core/state.js";
 
 // PreToolUse guard (PLAN §9.1). Pure in-process: no external commands; aim < 100ms.
 
@@ -40,7 +41,18 @@ export function guard(input: HookInput, root: string): HookOutcome {
     input.tool_name === "Bash"
       ? checkBash(ti.command ?? "", root, isProtected)
       : checkPath(ti.file_path ?? ti.notebook_path, root, isProtected);
+  if (!reason) recordToolUse(root, input);
   return withWarning(reason ? { kind: "block", message: reason } : { kind: "pass" }, configError);
+}
+
+/** Tell Stop whether Claude may have changed a file since the last block (§9.3 yield rule). Never fails the guard. */
+function recordToolUse(root: string, input: HookInput): void {
+  const mayWrite = input.tool_name === "Bash" ? !bashOnlyReads(input.tool_input?.command ?? "") : true;
+  try {
+    noteToolUse(root, input.session_id, mayWrite);
+  } catch {
+    // state is best effort; the guard's decision doesn't depend on it
+  }
 }
 
 // ---- paths -------------------------------------------------------------------------------
@@ -181,6 +193,22 @@ function isAllowed(s: Segment): boolean {
   if (s.words.some((w) => w.startsWith("--output"))) return false;
   const w0 = basename(s.words[0] ?? "");
   return READ_ONLY.has(w0) || (w0 === "git" && ALLOWED_GIT.has(s.words[1] ?? ""));
+}
+
+// Commands that only read or print, for the yield rule. Output redirects still count as writes.
+const PRINTS = new Set(["pwd", "echo", "printf", "cd", "true", "which", "type", "stat", "basename", "dirname"]);
+const READ_GIT = new Set(["diff", "log", "show", "status", "ls-files", "rev-parse", "blame", "grep"]);
+
+/** True when every segment of `cmd` only reads: a read-only command, no output redirect, nothing opaque. */
+export function bashOnlyReads(cmd: string): boolean {
+  const { segments, opaque } = deepSegments(cmd);
+  if (opaque) return false;
+  return segments.every((s) => {
+    if (s.targets.length > 0 || s.words.some((w) => w.startsWith("--output"))) return false;
+    if (s.words.length === 0) return true;
+    const w0 = basename(s.words[0] ?? "");
+    return READ_ONLY.has(w0) || PRINTS.has(w0) || (w0 === "git" && READ_GIT.has(s.words[1] ?? ""));
+  });
 }
 
 // `--file=x` style words; with opaque substitutions also split "$(sed -i x tsconfig.json)" into its parts.
