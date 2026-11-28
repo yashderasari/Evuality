@@ -180,6 +180,7 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
   "sourceExtensions": [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"],
   "ignore": ["dist/**", "build/**", "coverage/**", "node_modules/**", "**/*.d.ts", "**/generated/**"],
   "testGlobs": ["**/*.test.*", "**/*.spec.*", "**/__tests__/**"],
+  "coverageExclude": [],
   "protectedPaths": [
     ".claude/settings.json",
     ".claude/settings.local.json",
@@ -204,6 +205,7 @@ Path: `.claude/evuality/config.json`. Validate with zod. Unknown keys are an err
 ```
 
 - Config globs are protected at any depth (`**/`), so nested workspace configs are covered. `.claude/**` entries are root only.
+- `coverageExclude`: globs left out of coverage only (generated code, for example). Every other check still applies to them.
 - `package.json` is protected because Claude can loosen scripts or remove the harness there. When it legitimately needs a new dependency, it asks you.
 - `commands.*`: `null` means auto detect. A string array such as `["npm", "run", "typecheck"]` overrides it.
 - Use `picomatch` for globs.
@@ -267,6 +269,7 @@ Matchers: `Edit|Write|NotebookEdit` and `Bash`.
   4. A `--output…` argument makes a segment a write, even for a read only command (`git diff --output=tsconfig.json`).
   5. A directory that contains a protected path counts as protected (`rm -rf .claude`).
   6. Output redirects are judged by their target: `cat tsconfig.json > /tmp/out` is allowed, `… > tsconfig.json` is blocked.
+  7. `evuality baseline` (via `npx`, `node_modules/.bin` or `node …/evuality/dist/cli.js`) is always blocked: only the user re-baselines.
 - No other checks. Section 9.3 has the backstop.
 
 **Budget:** aim for under 100ms, no external processes. Tests assert that no process is spawned and that the fastest of 5 whole-process runs stays under a 250ms ceiling.
@@ -301,7 +304,7 @@ Don't exit early on `stop_hook_active`. The retry counter handles loops. Claude 
    - `typecheck`
    - `projectLint` (only if a `lint` script exists or a command is configured)
 4. If group A has failures (or tool errors under `block`), skip group B and report. Tool errors under `warn` don't stop group B.
-5. **Group B** (expensive):
+5. **Group B** (expensive, run concurrently, each with its own timeout):
    - `knip`
    - `jscpd`
    - Tests and coverage
@@ -381,19 +384,27 @@ Scan added lines in changed source and test files for:
 
 ### 12.3 `knip` (whole repo, against a baseline)
 1. Run `<repo>/node_modules/.bin/knip --reporter json --no-progress`.
-2. Normalize issues to `key = knip|<issueType>|<file>|<symbol>`.
+2. Normalize issues to `key = knip|<issueType>|<file>|<symbol>`. The symbol is the name, `Namespace.name` for enum and namespace members, `a|b` (sorted) for duplicate-export groups, and the path itself for unused files. No positions, so moving code within a file keeps the key.
 3. `fail` on findings whose key isn't in the baseline.
-4. Missing binary or unparsable JSON counts as `error`.
+4. Missing binary, timeout, truncated or unparsable JSON counts as `error`.
+5. Checked against knip 6.49: the JSON is `{ "issues": [{ "file", "<issueType>": [{ "name", "namespace"?, "line", "col", "pos" }] }] }`, one entry per file, every issue type an array (`duplicates` items are arrays of `{ name }`). Exit 1 when there are issues, 2 on a config error (no JSON on stdout).
 
 ### 12.4 `jscpd` (whole repo, against a baseline)
 1. Run with:
    - `--min-tokens <duplicateMinTokens>`
-   - `--reporters json --output <tmpdir>`
-   - `--ignore` from config plus `testGlobs`
-   - `--silent`
-2. Parse the JSON report.
-3. Keep duplicate pairs where at least one side is a changed file.
-4. `key = jscpd|<fileA>|<fileB>|<hash of fragment>`, with files sorted. Fail on keys not in the baseline.
+   - `--reporters json,silent --output <tmpdir>`
+   - `--pattern **/*.{<sourceExtensions>}`
+   - `--ignore <glob>` once per glob, from config `ignore` plus `testGlobs` plus `**/node_modules/**`
+   - `.` (the repo root)
+2. Parse `<tmpdir>/jscpd-report.json`. Missing or unparsable: `error`.
+3. Keep duplicate pairs where at least one side is a changed source file, and report on the changed side.
+4. `key = jscpd|<fileA>|<fileB>|<hash of fragment>`, with files sorted. The hash ignores whitespace, so moving the block keeps the key. Fail on keys not in the baseline.
+5. Checked against jscpd 5.4.3, a rewrite with these differences from the original plan:
+   - There is no `--silent` flag; `silent` is a reporter.
+   - `--ignore` may repeat, but jscpd splits every value on commas, so brace globs (`**/*.{gen,auto}.ts`) never work there. The harness re-applies the ignore globs to the report with picomatch.
+   - `.gitignore` is respected by default.
+   - Duplicates exit 0.
+   - Report: `{ "duplicates": [{ "format", "lines", "tokens", "fragment", "kind", "isNew", "firstFile": { "name", "start", "end", "startLoc", "endLoc" }, "secondFile": {…} }], "statistics": {…} }`. Paths are relative to the scan root.
 
 ### 12.5 Tests and coverage
 
@@ -422,14 +433,19 @@ Scan added lines in changed source and test files for:
 
 ## 13. Baseline (`baseline.ts`)
 
-- File: `.claude/evuality/baseline.json`, protected:
+- File: `.claude/evuality/baseline.json`, protected. Keys are sorted:
 
 ```json
 { "version": 1, "createdAt": "...", "keys": { "knip": [], "jscpd": [], "tsc": [] } }
 ```
 
-- `evuality baseline` runs knip and jscpd on the whole repo and writes all current keys. You run this yourself once at install, and later only on purpose.
-- A missing baseline counts as empty, so every current finding is "new". `doctor` warns about this.
+- `evuality baseline` runs typecheck, knip and jscpd (every pair, not just changed files) on the whole repo and writes all current keys. It also runs the project lint command, so a broken group A tool is noticed. You run this yourself once at install, and later only on purpose. The guard blocks Claude from running it (§9.1).
+- It **refuses to write** when the config is invalid or any of these tools returns `error`, so a baseline is never saved from broken output. Type errors and lint failures are not errors: they are what gets recorded.
+- Type errors: `key = tsc|<code>|<file>|<message hash>`. Only type errors beyond the baseline fail.
+- Keys are compared as a multiset: if the baseline has a key twice and there are now three findings with it, one is new (the last by file and line).
+- A missing baseline counts as empty, so every current finding is "new". `doctor` warns about this. An unreadable or invalid baseline also counts as empty, and Stop, `check` and `doctor` say so.
+- The baseline file is part of Stop's fingerprint, so re-baselining (or deleting a gitignored baseline) reruns the checks.
+- `doctor` shows whether it exists, `createdAt`, and the key count per kind.
 
 ## 14. CLI commands
 
@@ -580,9 +596,13 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 - An unused export that existed before baselining: pass.
 - A new unused export: exit 2.
 - A new duplicate block in a changed file: exit 2.
-- An old duplicate between unchanged files: pass.
+- An old duplicate between unchanged files: pass, with or without a baseline.
 - Unparsable tool output: `error`.
 - A type error that existed before baselining: pass. A new type error: exit 2.
+- Baseline keys stay the same when code moves within a file, for knip, jscpd and tsc.
+- `baseline` refuses (exit 1, nothing written) when a tool errors or the config is invalid.
+- `doctor` shows whether a baseline exists, when it was made, and its key counts.
+- A file matching `coverageExclude` at 0% coverage passes, and the same file still fails lint rules.
 
 ### Phase 6: Install, bench and trial
 **Build:** the `install` command, `doctor --bench`, README (setup, config, limitations).
@@ -596,7 +616,7 @@ If `node_modules` is missing, the command fails with a non blocking error, which
 ## 17. Known limitations (put these in the README)
 
 - The Bash guard is best effort. A determined agent can still change protected files through scripts. The Stop warning on protected diffs is the backstop, and you should review those diffs.
-- The baseline only freezes knip and jscpd findings. Complexity and LOC apply to every changed file, including old code you touch.
+- The baseline only freezes knip, jscpd and type-error findings. Complexity and LOC apply to every changed file, including old code you touch.
 - Coverage only measures lines executed, not test quality. Mutation testing comes later.
 - Coverage is in-process: code that tests only reach by spawning a subprocess (a CLI entry point, for example) reports 0%.
 - Hooks enforce rules, not good design. Plan review and reading diffs still matter.

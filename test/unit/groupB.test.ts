@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { runHook, type HookIO } from "../../src/core/hookIO.js";
 import { gradeSource, gradeTest } from "../fixtures/coverage.js";
-import { makeRepo, stopInput, TSCONFIG, type Repo } from "../fixtures/repo.js";
+import { makeRepo, stopInput, TSCONFIG, WITHOUT_KNIP_JSCPD, type Repo } from "../fixtures/repo.js";
 
 vi.mock("../../src/core/exec.js", async (importOriginal) => {
   const real = await importOriginal<typeof import("../../src/core/exec.js")>();
@@ -13,7 +13,7 @@ const { check } = await import("../../src/check.js");
 
 // tsconfig that resolves `vitest` types from the fixture's node_modules
 const TS = JSON.stringify({ ...JSON.parse(TSCONFIG), compilerOptions: { ...JSON.parse(TSCONFIG).compilerOptions, module: "esnext", moduleResolution: "bundler" } });
-const vitestRepo = (files: Record<string, string> = {}) => makeRepo({ "tsconfig.json": TS, ...files }).withTsc().withVitest().commit("tools");
+const vitestRepo = (files: Record<string, string> = {}) => makeRepo({ ...WITHOUT_KNIP_JSCPD, "tsconfig.json": TS, ...files }).withTsc().withVitest().commit("tools");
 
 async function stop(repo: Repo) {
   vi.mocked(exec).mockClear();
@@ -88,7 +88,7 @@ describe("evuality check", { timeout: 120_000 }, () => {
     const r = await runCheck(repo);
     expect(r.code).toBe(1);
     expect(r.out).toMatch(/^evuality check: 50 source and 0 test files \(changed since merge-base HEAD main\)/);
-    expect(r.out).toMatch(/ {2}pass {5}suppressions\n {2}pass {5}eslint\n {2}pass {5}typecheck\n {2}skipped {2}projectLint: no lint command or script\n {2}FAIL {5}tests \(50\)/);
+    expect(r.out).toMatch(/ {2}pass {5}suppressions\n {2}pass {5}eslint\n {2}pass {5}typecheck\n {2}skipped {2}projectLint: no lint command or script\n {2}skipped {2}knip: disabled in config\n {2}skipped {2}jscpd: disabled in config\n {2}FAIL {5}tests \(50\)/);
     expect(r.out.match(/coverage\s+0% lines covered/g)).toHaveLength(50);
     expect(r.out).not.toMatch(/more findings/);
   });

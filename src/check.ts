@@ -2,6 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { protectedChanges } from "./checks/protectedDiff.js";
 import { runChecks, tally, type NamedResult } from "./checks/run.js";
+import { readBaseline } from "./core/baseline.js";
 import { loadConfigOrDefaults } from "./core/config.js";
 import { allFiles, changedFiles, classify, type Changes } from "./core/git.js";
 import { toRepoPath } from "./core/paths.js";
@@ -61,7 +62,7 @@ export async function check(root: string, argv: string[], log: (s: string) => vo
   const results = await runChecks(root, changes, config);
   for (const r of results) log(statusLine(r));
   const { findings, warnings } = tally(results, config);
-  for (const w of [...warnings, protectedChanges(changed, config), configError]) if (w) log(`\nwarning: ${w}`);
+  for (const w of [...warnings, readBaseline(root).error, protectedChanges(changed, config), configError]) if (w) log(`\nwarning: ${w}`);
   if (findings.length === 0) {
     log("\nAll checks passed.");
     return 0;

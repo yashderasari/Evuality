@@ -29,6 +29,7 @@ const schema = z.strictObject({
     .array(z.string())
     .default(["dist/**", "build/**", "coverage/**", "node_modules/**", "**/*.d.ts", "**/generated/**"]),
   testGlobs: z.array(z.string()).default(["**/*.test.*", "**/*.spec.*", "**/__tests__/**"]),
+  coverageExclude: z.array(z.string()).default([]), // left out of coverage only; every other check still applies
   // Config files are protected at any depth (monorepos); harness files only at the root.
   protectedPaths: z
     .array(z.string())

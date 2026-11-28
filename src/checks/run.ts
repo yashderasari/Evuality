@@ -1,7 +1,10 @@
+import { applyBaseline, readBaseline, type Baseline } from "../core/baseline.js";
 import type { Config } from "../core/config.js";
 import { addedLines, type Changes } from "../core/git.js";
 import { testsAndCoverage } from "./coverage/tests.js";
 import { runHarnessEslint } from "./eslintRules.js";
+import { jscpd } from "./jscpd.js";
+import { knip } from "./knip.js";
 import { projectLint } from "./projectLint.js";
 import { scanSuppressions } from "./suppressions.js";
 import { typecheck } from "./typecheck.js";
@@ -22,22 +25,27 @@ async function named(name: string, run: () => Promise<CheckResult> | CheckResult
 
 const skipped = (name: string, reason: string): NamedResult => ({ name, result: { status: "skipped", reason } });
 
-/** Group A: cheap checks, all run (concurrently), results collected. */
-export async function runGroupA(root: string, changes: Changes, config: Config): Promise<NamedResult[]> {
+/** Group A: cheap checks, all run (concurrently), results collected. Type errors in the baseline don't fail. */
+export async function runGroupA(root: string, changes: Changes, config: Config, baseline: Baseline): Promise<NamedResult[]> {
   const code = [...changes.sourceFiles, ...changes.testFiles];
   return Promise.all([
     named("suppressions", async () =>
       scanSuppressions(await addedLines(root, changes.base.sha, code, changes.untracked), new Set(changes.testFiles), config),
     ),
     named("eslint", () => runHarnessEslint(root, code, config)),
-    config.checks.typecheck ? named("typecheck", () => typecheck(root, config)) : skipped("typecheck", "disabled in config"),
+    config.checks.typecheck ? named("typecheck", async () => applyBaseline(await typecheck(root, config), baseline.keys.tsc)) : skipped("typecheck", "disabled in config"),
     config.checks.projectLint ? named("projectLint", () => projectLint(root, config)) : skipped("projectLint", "disabled in config"),
   ]);
 }
 
-/** Group B: expensive checks. Phase 4: tests and coverage; knip and jscpd arrive in Phase 5. */
-export async function runGroupB(root: string, changes: Changes, config: Config): Promise<NamedResult[]> {
-  return [config.checks.coverage ? await named("tests", () => testsAndCoverage(root, changes.sourceFiles, config)) : skipped("tests", "disabled in config")];
+/** Group B: expensive checks, concurrently. knip and jscpd look at the whole repo; only findings beyond the baseline fail. */
+export async function runGroupB(root: string, changes: Changes, config: Config, baseline: Baseline): Promise<NamedResult[]> {
+  const changed = new Set(changes.sourceFiles);
+  return Promise.all([
+    config.checks.knip ? named("knip", async () => applyBaseline(await knip(root, config), baseline.keys.knip)) : skipped("knip", "disabled in config"),
+    config.checks.jscpd ? named("jscpd", async () => applyBaseline(await jscpd(root, changed, config), baseline.keys.jscpd)) : skipped("jscpd", "disabled in config"),
+    config.checks.coverage ? named("tests", () => testsAndCoverage(root, changes.sourceFiles, config)) : skipped("tests", "disabled in config"),
+  ]);
 }
 
 /** A group passes when nothing failed and no tool error blocks (tool errors only block under `block`). */
@@ -45,11 +53,14 @@ export function groupPassed(results: NamedResult[], config: Config): boolean {
   return results.every((r) => r.result.status !== "fail" && !(r.result.status === "error" && config.toolErrorPolicy === "block"));
 }
 
-/** Group A, then group B only if group A passed. */
+const GROUP_B = ["knip", "jscpd", "tests"];
+
+/** Group A, then group B only if group A passed. The baseline is read once; an unreadable one counts as empty. */
 export async function runChecks(root: string, changes: Changes, config: Config): Promise<NamedResult[]> {
-  const a = await runGroupA(root, changes, config);
-  if (!groupPassed(a, config)) return [...a, skipped("tests", "group A failed")];
-  return [...a, ...(await runGroupB(root, changes, config))];
+  const { baseline } = readBaseline(root);
+  const a = await runGroupA(root, changes, config, baseline);
+  if (!groupPassed(a, config)) return [...a, ...GROUP_B.map((n) => skipped(n, "group A failed"))];
+  return [...a, ...(await runGroupB(root, changes, config, baseline))];
 }
 
 /** Findings that block (tool errors become findings under `block`) and tool errors that only warn. */

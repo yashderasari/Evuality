@@ -4,8 +4,10 @@ import { enableCompileCache } from "node:module";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { benchPostEdit } from "./bench.js";
+import { baselineCommand } from "./baselineCommand.js";
 import { check } from "./check.js";
 import { typecheckCommand } from "./checks/typecheck.js";
+import { BASELINE_PATH, readBaseline } from "./core/baseline.js";
 import { CONFIG_PATH, loadConfigOrDefaults, type Config } from "./core/config.js";
 import { exec } from "./core/exec.js";
 import { NotARepo, resolveBase } from "./core/git.js";
@@ -19,8 +21,7 @@ import { stopSpec } from "./hooks/stop.js";
 // Every hook is a fresh process; caching compiled ESLint/TypeScript code saves ~70ms per post-edit (Node >= 22.1).
 enableCompileCache?.();
 
-const USAGE = "usage: evuality <hook guard|post-edit|stop|session-start | check [--all | --files <path>…] | doctor [--bench]>";
-const BASELINE_PATH = ".claude/evuality/baseline.json";
+const USAGE = "usage: evuality <hook guard|post-edit|stop|session-start | check [--all | --files <path>…] | baseline | doctor [--bench]>";
 
 const hooks: Record<string, HookSpec> = { guard: guardSpec, "post-edit": postEditSpec, stop: stopSpec, "session-start": sessionStartSpec };
 
@@ -48,8 +49,16 @@ async function doctor(root: string): Promise<number> {
   await doctorBase(root, cfg);
   await doctorTools(root, cfg);
   line("ok", "thresholds", Object.entries(cfg.thresholds).map(([k, v]) => `${k}=${v}`).join(" "));
-  if (existsSync(join(root, BASELINE_PATH))) line("ok", "baseline", BASELINE_PATH);
-  else line("warn", "baseline", `missing ${BASELINE_PATH}: every knip/jscpd finding counts as new. Run \`evuality baseline\`.`);
+  const b = readBaseline(root);
+  if (b.error) {
+    ok = false;
+    line("FAIL", "baseline", b.error);
+  } else if (b.exists) {
+    const k = b.baseline.keys;
+    line("ok", "baseline", `${BASELINE_PATH} created ${b.baseline.createdAt} (knip ${k.knip.length}, jscpd ${k.jscpd.length}, tsc ${k.tsc.length} keys)`);
+  } else {
+    line("warn", "baseline", `missing ${BASELINE_PATH}: every knip, jscpd and type-error finding counts as new. Run \`evuality baseline\`.`);
+  }
   return ok ? 0 : 1;
 }
 
@@ -94,6 +103,7 @@ async function main(argv: string[]): Promise<number> {
   const root = process.env.CLAUDE_PROJECT_DIR || process.cwd();
   if (cmd === "hook") return hook(sub);
   if (cmd === "check") return check(root, argv.slice(1));
+  if (cmd === "baseline") return baselineCommand(root);
   if (cmd === "doctor") {
     const code = await doctor(root);
     return sub === "--bench" ? Math.max(code, await bench()) : code;

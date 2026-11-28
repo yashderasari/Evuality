@@ -14,6 +14,8 @@ const blockedPath = (p: string) =>
   `Blocked: ${p} is protected by the quality harness. If this change is needed, stop and ask the user.`;
 const NO_VERIFY = "Blocked: --no-verify skips git hooks. Fix what the hook reports instead, or stop and ask the user.";
 const FORCE_PUSH = "Blocked: force push can overwrite remote history. Stop and ask the user.";
+const REBASELINE =
+  "Blocked: `evuality baseline` rewrites the list of accepted findings. Only the user runs it. Fix the new findings instead, or stop and ask the user.";
 const DEP_CHANGE =
   "Blocked: adding or removing dependencies edits package.json, which is protected. Stop and ask the user to make the dependency change.";
 
@@ -155,8 +157,13 @@ function changesDependencies(words: string[]): boolean {
   return subs.has(sub) && (basename(pm) !== "npm" || pkgs.length > 0) && !global;
 }
 
+/** `npx evuality baseline`, `node_modules/.bin/evuality baseline`, `node …/evuality/dist/cli.js baseline`. */
+const runsBaseline = (words: string[]) =>
+  words.includes("baseline") && words.some((w) => /(^|\/)evuality$/.test(w) || /evuality\/dist\/cli\.js$/.test(w));
+
 function alwaysBlocked({ words }: Segment): string | null {
   if (words.includes("--no-verify")) return NO_VERIFY;
+  if (runsBaseline(words)) return REBASELINE;
   if (changesDependencies(words)) return DEP_CHANGE;
   if (basename(words[0] ?? "") !== "git") return null;
   if (words.includes("commit") && words.some((w) => shortFlagWith("n").test(w))) return NO_VERIFY; // -n = --no-verify

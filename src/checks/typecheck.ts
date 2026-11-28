@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "../core/config.js";
@@ -28,14 +29,16 @@ export function parseTsc(output: string): Finding[] {
     const last = out[out.length - 1];
     if (d) {
       const [, file = "", ln = "0", code = "", msg = ""] = d;
-      out.push({ checkId: "typecheck", file, line: Number(ln), rule: code, message: msg, key: `typecheck|${code}|${file}|${msg}` });
+      out.push({ checkId: "typecheck", file, line: Number(ln), rule: code, message: msg, key: "" });
     } else if (g) {
       const [, code = "", msg = ""] = g;
-      out.push({ checkId: "typecheck", rule: code, message: msg, key: `typecheck|${code}||${msg}` });
+      out.push({ checkId: "typecheck", rule: code, message: msg, key: "" });
     } else if (last && /^\s+\S/.test(line)) {
       last.message += `\n${line.trimEnd()}`; // elaboration ("  Type 'x' is not assignable to …")
     }
   }
+  // Baseline key (PLAN §13): no line numbers, so moving code within a file keeps it; computed after continuations join.
+  for (const f of out) f.key = `tsc|${f.rule}|${f.file ?? ""}|${createHash("sha256").update(f.message).digest("hex").slice(0, 16)}`;
   return out;
 }
 

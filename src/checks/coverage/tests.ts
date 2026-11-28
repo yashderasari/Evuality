@@ -1,6 +1,7 @@
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
+import picomatch from "picomatch";
 import type { Config } from "../../core/config.js";
 import { exec } from "../../core/exec.js";
 import { toRepoPath } from "../../core/paths.js";
@@ -59,7 +60,9 @@ function runnerPrefix(root: string, runner: Runner, config: Config): { argv: str
   return { argv: runner === "vitest" ? [...bin.argv, "run"] : bin.argv };
 }
 
-export async function testsAndCoverage(root: string, sourceFiles: string[], config: Config): Promise<CheckResult> {
+export async function testsAndCoverage(root: string, changedSources: string[], config: Config): Promise<CheckResult> {
+  const excluded = picomatch(config.coverageExclude, { dot: true });
+  const sourceFiles = config.coverageExclude.length > 0 ? changedSources.filter((f) => !excluded(f)) : changedSources;
   const runner = detectRunner(root);
   if (!runner) return { status: "skipped", reason: config.commands.test ? "commands.test is set but neither vitest nor jest is a dependency, so the result flags are unknown" : "no vitest or jest dependency" };
   const prefix = runnerPrefix(root, runner, config);

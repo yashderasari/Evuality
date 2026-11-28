@@ -33,6 +33,8 @@ export type Repo = {
   withVitest: () => Repo;
   /** Link the harness's jest and declare the dependency. */
   withJest: () => Repo;
+  /** Link the harness's knip and jscpd into node_modules/.bin (standing in for the repo's own). */
+  withKnipJscpd: () => Repo;
 };
 
 function link(root: string, pkg: string, bin?: [string, string]): void {
@@ -82,7 +84,15 @@ export function makeRepo(files: Record<string, string> = {}, opts: { init?: bool
       link(root, "jest", ["jest", "../jest/bin/jest.js"]);
       return repo.write("package.json", JSON.stringify({ name: "fixture", devDependencies: { jest: "*" } }));
     },
+    withKnipJscpd: () => {
+      link(root, "knip", ["knip", "../knip/bin/knip.js"]);
+      link(root, "jscpd", ["jscpd", "../jscpd/run-jscpd.js"]);
+      return repo;
+    },
     fakeBin: (name, script) => {
+      // Remove first: if .bin/<name> is a symlink into the harness (withKnipJscpd, withTsc…), writing through it
+      // would overwrite the harness's own tool. rmSync on a symlink removes the link, never its target.
+      rmSync(join(root, "node_modules/.bin", name), { force: true });
       repo.write(`node_modules/.bin/${name}`, `#!/bin/sh\n${script}\n`);
       chmodSync(join(root, "node_modules/.bin", name), 0o755);
       return repo;
@@ -96,9 +106,18 @@ export function makeRepo(files: Record<string, string> = {}, opts: { init?: bool
   return repo;
 }
 
-/** A typical TS repo: tsconfig, one clean source file, committed on main; tsc linked in. */
+/**
+ * knip and jscpd off, in a gitignored config: fixtures for other checks shouldn't need them installed, and an
+ * ignored config isn't a "changed protected file". Tests that write their own config.json replace this.
+ */
+export const WITHOUT_KNIP_JSCPD = {
+  ".gitignore": "node_modules/\n.claude/evuality/config.json\n",
+  ".claude/evuality/config.json": JSON.stringify({ checks: { knip: false, jscpd: false } }),
+};
+
+/** A typical TS repo: tsconfig, one clean source file, committed on main; tsc linked in; knip and jscpd off. */
 export function tsRepo(extra: Record<string, string> = {}): Repo {
-  return makeRepo({ "tsconfig.json": TSCONFIG, "src/a.ts": "export const a: number = 1;\n", ...extra }).withTsc();
+  return makeRepo({ ...WITHOUT_KNIP_JSCPD, "tsconfig.json": TSCONFIG, "src/a.ts": "export const a: number = 1;\n", ...extra }).withTsc();
 }
 
 export function stopInput(root: string, session = "s1"): string {

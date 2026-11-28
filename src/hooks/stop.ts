@@ -1,8 +1,11 @@
+import { existsSync, readFileSync } from "node:fs";
+import { join } from "node:path";
 import { detectRunner } from "../checks/coverage/tests.js";
 import { protectedChanges } from "../checks/protectedDiff.js";
 import { runChecks, tally } from "../checks/run.js";
 import { typecheckCommand } from "../checks/typecheck.js";
 import type { Finding } from "../checks/types.js";
+import { BASELINE_PATH, readBaseline } from "../core/baseline.js";
 import { loadConfigOrDefaults, type Config } from "../core/config.js";
 import { changedFiles, NotARepo } from "../core/git.js";
 import { withWarning, type HookInput, type HookOutcome, type HookSpec } from "../core/hookIO.js";
@@ -10,7 +13,7 @@ import { formatFindings } from "../core/report.js";
 import { resolveBin, scriptCommand } from "../core/resolve.js";
 import { cleanOldState, fingerprint, readState, stateDir, writeState } from "../core/state.js";
 
-// Stop (PLAN §9.3): group A, then group B (tests and coverage; knip and jscpd arrive in Phase 5) if A passed.
+// Stop (PLAN §9.3): group A, then group B (knip, jscpd, tests and coverage) if A passed.
 
 export const stopSpec: HookSpec = { name: "stop", requires: ["session_id"], handler: stop };
 
@@ -37,10 +40,10 @@ export async function stop(input: HookInput, root: string): Promise<HookOutcome>
   if (fp !== null && fp === state.lastWarnFingerprint && state.lastWarning) return { kind: "warn", message: state.lastWarning };
 
   const { findings, warnings: toolWarnings } = tally(await runChecks(root, changes, config), config);
-  const warnings = [...toolWarnings, protectedWarning, configError].filter((w): w is string => w !== null);
+  const warnings = [...toolWarnings, readBaseline(root).error, protectedWarning, configError].filter((w): w is string => w !== null);
 
   if (findings.length === 0) {
-    const warning = join(warnings);
+    const warning = joinWarnings(warnings);
     // A pass with warnings is remembered separately, so an unchanged repo repeats the warning without rerunning.
     writeState(dir, session, warning === null ? { failures: 0, lastPassFingerprint: fp } : { failures: 0, lastWarnFingerprint: fp, lastWarning: warning });
     return withWarning(PASS, warning);
@@ -50,18 +53,21 @@ export async function stop(input: HookInput, root: string): Promise<HookOutcome>
   if (failures > config.maxStopRetries) {
     writeState(dir, session, { failures: 0 });
     const msg = `Quality gate still failing after ${config.maxStopRetries} retries. Review manually: ${summary(findings)}`;
-    return withWarning({ kind: "warn", message: msg }, join(warnings));
+    return withWarning({ kind: "warn", message: msg }, joinWarnings(warnings));
   }
   writeState(dir, session, { failures });
   const report = formatFindings(findings, { maxLines: config.maxFeedbackLines, attempt: { n: failures, max: config.maxStopRetries } });
-  return withWarning({ kind: "block", message: report }, join(warnings));
+  return withWarning({ kind: "block", message: report }, joinWarnings(warnings));
 }
 
 /** Which commands would run: installing a missing tool changes this, so a remembered warning is rechecked. */
 function toolsFingerprint(root: string, config: Config): string {
   const runner = detectRunner(root);
   const runnerBin = runner ? resolveBin(root, runner).ok : null;
-  return JSON.stringify([typecheckCommand(root, config), scriptCommand(root, config.commands.lint, "lint"), runner, runnerBin]);
+  const bins = ["knip", "jscpd"].map((b) => resolveBin(root, b).ok);
+  // The baseline may be gitignored: hash it here so rebaselining (or deleting it) reruns the checks.
+  const baseline = existsSync(join(root, BASELINE_PATH)) ? readFileSync(join(root, BASELINE_PATH), "utf8") : null;
+  return JSON.stringify([typecheckCommand(root, config), scriptCommand(root, config.commands.lint, "lint"), runner, runnerBin, bins, baseline]);
 }
 
 /** e.g. "typecheck: 2, eslint: 1 (src/a.ts, src/b.ts)" */
@@ -73,4 +79,4 @@ function summary(findings: Finding[]): string {
   return [...counts].map(([k, n]) => `${k}: ${n}`).join(", ") + fileList;
 }
 
-const join = (ws: string[]) => (ws.length > 0 ? ws.join("\n") : null);
+const joinWarnings = (ws: string[]) => (ws.length > 0 ? ws.join("\n") : null);
